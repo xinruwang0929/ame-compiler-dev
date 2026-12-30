@@ -1,0 +1,212 @@
+{
+  "schema": 1,
+  "updated": "2026-12-30",
+  "note": "两套 LLVM 和 guest 链接器的公开来源、取得方式和逐项验证状态。身份指纹（版本、构建 targets、样本文件 SHA256）仍以 versions.yaml 的 llvm 一节为准，两个文件共有的字段由 scripts/fetch_llvm.py 和 scripts/check_toolchains.py 交叉核对。本文件不含本机路径，也不分发任何安装包。",
+  "roles": {
+    "frontend_mlir": {
+      "env": "AME_FRONTEND_LLVM",
+      "version": "24.0.0git",
+      "purpose": "只在构建 TileLang-RISCV 时使用：CMake 的 find_package(LLVM/MLIR) 从这里取头文件和静态库，编译 src/target/codegen_riscv.cc。算子导出和后端编译阶段不用它。",
+      "official": {
+        "project": "https://github.com/buddy-compiler/buddy-mlir",
+        "release_tag": "release/v0.1.0",
+        "release_url": "https://github.com/buddy-compiler/buddy-mlir/releases/tag/release/v0.1.0",
+        "release_published": "2026-10-15T16:53:47Z",
+        "release_commit": "2860a0e135966387e22c48e61105c99a824ef7fe",
+        "llvm_repo": "https://github.com/RuyiAI-Stack/llvm-project",
+        "llvm_commit": "3845a20590afedfbece4d000f97a6cfbbea3bf43",
+        "llvm_commit_note": "Buddy 发布提交记录的 llvm 子模块指针（[RISCV] Add A100 HP/SP and pack/unpack lowering with calibrated scheduling (#31)，2026-10-03）。安装包里 include/llvm/Support/VCSRevision.h 的 LLVM_REVISION 未定义，二进制本身不记录源码提交；所以这是发布仓库的记录，不是从包里读出来的。"
+      },
+      "asset": {
+        "name": "llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.gz",
+        "url": "https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.0/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.gz",
+        "size": 1609674670,
+        "sha256": "fe7a9f3dde466decbfa50fc8f89494dcfc401b31826f8a8b513562aa37edaabd",
+        "github_api_digest": "sha256:fe7a9f3dde466decbfa50fc8f89494dcfc401b31826f8a8b513562aa37edaabd",
+        "compression": "gzip",
+        "uncompressed_bytes": 5303629334,
+        "entries": {
+          "file": 7353,
+          "symlink": 36,
+          "dir": 990
+        }
+      },
+      "required_files": [
+        "bin/llvm-config",
+        "lib/cmake/llvm/LLVMConfig.cmake",
+        "lib/cmake/mlir/MLIRConfig.cmake"
+      ],
+      "local_markers": [
+        ".extracted-ok"
+      ],
+      "recorded_build_recipe": {
+        "status": "仅根据发布仓库的记录整理，本轮没有从源码构建",
+        "source": "buddy-mlir scripts/release.sh @ 2860a0e135966387e22c48e61105c99a824ef7fe 的 build_llvm()",
+        "cmake": [
+          "-G Ninja",
+          "-DLLVM_ENABLE_PROJECTS=mlir;clang",
+          "-DLLVM_ENABLE_RUNTIMES=openmp",
+          "-DLLVM_TARGETS_TO_BUILD=host;RISCV",
+          "-DLLVM_ENABLE_ASSERTIONS=OFF",
+          "-DCMAKE_BUILD_TYPE=RELEASE",
+          "-DMLIR_ENABLE_BINDINGS_PYTHON=ON",
+          "-DMLIR_ENABLE_PYTHON_STABLE_ABI=ON",
+          "-DLLVM_INSTALL_UTILS=ON",
+          "-DCMAKE_INSTALL_PREFIX=<安装目录>"
+        ],
+        "packaging": "cmake --build --target install 之后 tar -C <安装目录> -czf … .：完整安装树，没有 strip，含 python_packages",
+        "consistency": "包内 LLVMConfig.cmake 导出的 LLVM_BUILD_TYPE=RELEASE、LLVM_ENABLE_ASSERTIONS=OFF、LLVM_TARGETS_TO_BUILD=RISCV;X86 与这份记录一致"
+      }
+    },
+    "buddy_ztt": {
+      "env": "AME_ZTT_LLVM",
+      "version": "24.0.0git",
+      "purpose": "Buddy-MLIR 构建期链接的 LLVM/MLIR 库（LLVM_DIR、MLIR_DIR），以及后端流程里直接调用的 clang、llvm-mc、llvm-objdump 和 TileLang 导出时通过 TILELANG_RISCV_LLVM_ROOT 找到的 mlir-translate 等工具。带 RuyiAI-Stack 的 XAME（Ztt）RISC-V 扩展。",
+      "official": {
+        "project": "https://github.com/buddy-compiler/buddy-mlir",
+        "release_tag": "release/v0.1.11",
+        "release_url": "https://github.com/buddy-compiler/buddy-mlir/releases/tag/release/v0.1.11",
+        "release_published": "2026-12-07T23:41:31Z",
+        "release_commit": "a10fd4d4be34a49c89d5cbf52f158c7284cbac0d",
+        "llvm_repo": "https://github.com/RuyiAI-Stack/llvm-project",
+        "llvm_commit": "163d6a753b583aa6b216cd54da198e2769d249c6",
+        "llvm_commit_note": "Buddy 发布提交（也是归档的 old 后端 a10fd4d4）记录的 llvm 子模块指针（[RISCV] Add XSAI ZAMES and ZMASYNC vendor extensions (#33)，2026-11-18）。安装包的 VCSRevision.h 同样不记录源码提交。"
+      },
+      "asset": {
+        "name": "llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst",
+        "url": "https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.11/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst",
+        "size": 954208238,
+        "sha256": "1fe28f9b7286e37b972e804916f705705a5f0a329c10036bab21fd7cbde76657",
+        "github_api_digest": "sha256:1fe28f9b7286e37b972e804916f705705a5f0a329c10036bab21fd7cbde76657",
+        "compression": "zstd",
+        "uncompressed_bytes": 6166697209,
+        "entries": {
+          "file": 7297,
+          "symlink": 39,
+          "dir": 979
+        }
+      },
+      "required_files": [
+        "bin/llvm-config",
+        "lib/cmake/llvm/LLVMConfig.cmake",
+        "lib/cmake/mlir/MLIRConfig.cmake",
+        "include/llvm/Support/RISCVXAME.h",
+        "include/llvm/IR/IntrinsicsRISCVXAME.td"
+      ],
+      "local_markers": [],
+      "ztt": {
+        "spec": "Ztt v0.6",
+        "features": "+m,+a,+f,+d,+c,+xame,+xame-gem5",
+        "source": "RuyiAI-Stack/llvm-project 的 XAME 扩展，已包含在这个预编译包里。Buddy a10fd4d4 和 5081aad1 都没有 patches/llvm，使用官方包不需要另打补丁。",
+        "source_files": [
+          "llvm/lib/Target/RISCV/RISCVInstrInfoXAME.td",
+          "llvm/lib/Target/RISCV/RISCVXAMEState.cpp"
+        ],
+        "installed_headers": [
+          "include/llvm/Support/RISCVXAME.h",
+          "include/llvm/IR/IntrinsicsRISCVXAME.td"
+        ],
+        "gem5_profile": {
+          "tile_side": 4,
+          "matrix_registers": 32,
+          "accumulator_registers": 4
+        }
+      },
+      "recorded_build_recipe": {
+        "status": "仅根据发布仓库的记录整理，本轮没有从源码构建",
+        "source": "buddy-mlir scripts/release.sh @ a10fd4d4be34a49c89d5cbf52f158c7284cbac0d 的 build_llvm() 和 slim_llvm_copy()",
+        "cmake": [
+          "-G Ninja",
+          "-DLLVM_ENABLE_PROJECTS=mlir;clang;lld",
+          "-DLLVM_ENABLE_RUNTIMES=openmp",
+          "-DLLVM_TARGETS_TO_BUILD=host;RISCV;NVPTX;AMDGPU",
+          "-DLLVM_ENABLE_ASSERTIONS=OFF",
+          "-DLLVM_ENABLE_DUMP=ON",
+          "-DCMAKE_BUILD_TYPE=RELEASE",
+          "-DMLIR_ENABLE_BINDINGS_PYTHON=ON",
+          "-DMLIR_ENABLE_PYTHON_STABLE_ABI=ON",
+          "-DLLVM_INSTALL_UTILS=ON",
+          "-DCMAKE_INSTALL_PREFIX=<安装目录>"
+        ],
+        "packaging": "安装树的副本：strip 可执行文件，删除 python_packages，再用 zstd -19 --long=27 压成 .tar.zst",
+        "consistency": "包内 LLVMConfig.cmake 导出的 LLVM_BUILD_TYPE=RELEASE、LLVM_ENABLE_ASSERTIONS=OFF、LLVM_TARGETS_TO_BUILD=RISCV;NVPTX;AMDGPU;X86 与这份记录一致"
+      }
+    },
+    "guest_linker": {
+      "env": "AME_LD_LLD",
+      "version": "LLD 21.0.0",
+      "sha256": "1defc0681850f72285dc0b0cca2c79ccc694d43a9494999adc27a7877617be16",
+      "purpose": "把 RV64 目标文件链接成 gem5 用的 ELF。它不是上面两套 LLVM 24 里的 lld（那一个是 LLD 24.0.0），而是 AME_gem5 仓库分发的 LLVM 21 预编译工具链。",
+      "official": {
+        "project": "https://github.com/OpenXiangShan/AME_gem5",
+        "commit": "6677b2c8f6e76363050427009d47c5481f9e53bf",
+        "branch": "ztt-v0.6-dev",
+        "submodule": "toolchain/AME_llvm",
+        "toolchain_repo": "https://github.com/OpenXiangShan/AME_llvm.git",
+        "toolchain_commit": "22c930a6825636cfeb0c3db676d3cf8b57375cfa",
+        "toolchain_commit_note": "分支 ztt-v0.6-dev 的当前提交（llvm 21 toolchain for AME ztt v0.6，2026-09-20）。该提交不含 LLVM 源码，只有分片和校验和；clang --version 只报 21.0.0git，不含源码提交。",
+        "prebuilt_archive": {
+          "name": "ame_toolchain.tar.gz",
+          "parts": [
+            "ame_toolchain.tar.gz.part000",
+            "ame_toolchain.tar.gz.part001"
+          ],
+          "checksum_file": "ame_toolchain.sha256",
+          "size": 116680812,
+          "sha256": "b789a3addd548e3820d94704f21193f64a6ce8a0d8496bc9f075181a37cf9882",
+          "parts_sha256": {
+            "ame_toolchain.tar.gz.part000": "3033b41399e8650b2a580b034a040354fb5895d77369a6b3520490db3bcc5c56",
+            "ame_toolchain.tar.gz.part001": "2c1467d7fecfc5167d9c4bf12e88e5affba4e51ea4803b3f27ad5d3fb4d7a2e1"
+          }
+        },
+        "install": "在 AME_gem5 检出里运行 ./scripts/build_toolchain.sh：合并分片、核对 SHA256、解压到 toolchain/install，并写入 .ame_toolchain_mode=packaged。本仓库的脚本只读这个目录，不代为安装。"
+      },
+      "source_build": {
+        "status": "仅根据公开仓库的说明整理，本轮没有从源码构建",
+        "upstream_llvm_repo": "https://github.com/llvm/llvm-project",
+        "upstream_llvm_commit": "b010a18d2b648cab83c83967ff26b8fde11acdc6",
+        "patches_repo": "https://github.com/OpenXiangShan/AME_llvm",
+        "patches_branch": "ztt-v0.6",
+        "patches_commit": "21f8826a3820c50067633f63f3eccd1571e930e4",
+        "prepare": "git clone --single-branch --branch ztt-v0.6 https://github.com/OpenXiangShan/AME_llvm.git && cd AME_llvm && ./prepare-llvm.sh（把 3 个补丁应用到固定提交的 llvm-project 上，结果在 .work/llvm-project）",
+        "cmake": "cmake -S .work/llvm-project/llvm -B build-boscztt -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang -DLLVM_TARGETS_TO_BUILD=RISCV -DLLVM_ENABLE_ASSERTIONS=ON",
+        "note": "AME_llvm 的另一个分支 ztt-v0.6（21f8826a，2026-12-10）发布的是针对上游 LLVM b010a18d 的 3 个补丁，时间晚于预编译包（2026-09-20）；两者是否对应同一份源码没有核对。AME_gem5@6677b2c8 的 ./scripts/build_toolchain.sh --src 写的是检出该分支后以 cmake -S llvm 构建，目标 clang lld llvm-objdump；而该分支的顶层没有 llvm/ 目录，只有 llvm-project 子模块、patches/ 和 prepare-llvm.sh，要先运行 prepare-llvm.sh。按哪一种执行、能否得到与预编译包相同的二进制，都没有验证。"
+      }
+    }
+  },
+  "buddy": {
+    "url": "https://github.com/buddy-compiler/buddy-mlir.git",
+    "old": {
+      "commit": "a10fd4d4be34a49c89d5cbf52f158c7284cbac0d",
+      "tag": "release/v0.1.11",
+      "llvm_gitlink": "163d6a753b583aa6b216cd54da198e2769d249c6"
+    },
+    "fp": {
+      "commit": "5081aad1e32ed9f5ebf96f30565b73f3c4c4eecb",
+      "pr": "https://github.com/buddy-compiler/buddy-mlir/pull/1149",
+      "llvm_gitlink": "b6987179e57e3421f3d916ac6303cc691255c129",
+      "llvm_gitlink_note": "比 old 的指针多一个 BDLAME 提交（[RISCV][BDLAME] Add BOSC BDL matrix backend support (#40)，2026-12-21）。BUDDY-001 保存的上游比较列出 27 个文件（IR、RISC-V 后端的汇编器、反汇编器、指令选择等，以及文档和测试），不含 mlir/。实验没有用这个指针构建 LLVM：新旧 Buddy 的 LLVM_DIR、MLIR_DIR 都指向 buddy_ztt 这一份 release/v0.1.11 的包。"
+    },
+    "both_use": "buddy_ztt",
+    "local_source_changes": false
+  },
+  "verification": {
+    "date": "2026-12-30",
+    "environment": "同一台 Ubuntu 24.04 x86_64（WSL2）机器，Python 3.12.3、CMake 3.28.3、Ninja 1.11.1、G++ 13.3.0、系统 libzstd 1.5.5；没有重新构建任何 LLVM 或 LLD",
+    "items": {
+      "frontend_release": "PASS：从官方 URL 重新下载，1,609,674,670 字节，SHA256 与锁定值、GitHub Release API 的 digest 相同。",
+      "frontend_install": "PASS：官方包在独立目录解压后与现用安装逐文件比较，并直接流式读取压缩包复核。7,353 个普通文件的 SHA256、36 个符号链接的目标全部相同；现用安装只多一个 0 字节的 .extracted-ok。",
+      "frontend_tilelang_cmake": "PASS：build.py frontend --configure-only 用新解压的目录配置 TileLang-RISCV 07397f10，CMake 的 LLVM_DIR、MLIR_DIR、TILELANG_RISCV_LLVM_ROOT 都指向它。只配置，没有重新构建前端。",
+      "backend_release": "PASS：复用本机已有的官方压缩包（没有重复下载），大小和 SHA256 与 GitHub Release API 的 digest 相同。",
+      "backend_install": "PASS：同样的两种比较。7,297 个普通文件的 SHA256、39 个符号链接的目标全部相同，没有额外文件。",
+      "ztt": "PASS：后端包识别 xame、xame-gem5，能汇编并反汇编 msettyp、mls.rm、mss.rm、mmul.ew、madd.ew、ame.acquire；前端包对这些报 unrecognized instruction。",
+      "buddy": "PASS：新旧 Buddy 的 CMakeCache.txt、identity.json 和已有编译记录都指向 release/v0.1.11 的包，两版的 buddy-llc、buddy-translate 逐字节相同。",
+      "linker": "PASS：本机分片与公开仓库 22c930a6 的 Git blob 相同，合并后的 ame_toolchain.tar.gz 通过仓库自带的 SHA256 校验，包内的 bin/ld.lld 与现用 ld.lld 的 SHA256 相同（LLD 21.0.0）。",
+      "cmake_cpp": "PASS：两份新解压的目录各自通过 find_package(LLVM)、find_package(MLIR)，并编译、链接、运行同一个最小 MLIR C++ 程序，输出相同。",
+      "guest_elf": "PASS：后端包的 clang、llvm-mc 加 LLD 21.0.0 链接出含 Ztt 指令的 RV64 ELF，后端包的 llvm-objdump 能反汇编出这些指令。没有运行 ELF。",
+      "toolchain_check": "PASS：check_toolchains.py 对归档安装和新解压的安装都通过；交换两套 LLVM 会 FAIL，把 Ztt 包里的 LLD 24 当链接器、或混入工具链的环境变量会给 WARN。",
+      "source_build": "未验证：没有从源码重建任何 LLVM 或 LLD。recorded_build_recipe 和 source_build 只是发布仓库的记录。",
+      "clean_machine": "未验证：没有在全新机器上从零取得全部依赖、构建前端和 Buddy 并编译两个算子。"
+    }
+  }
+}

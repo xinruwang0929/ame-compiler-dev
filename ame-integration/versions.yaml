@@ -99,8 +99,13 @@
     "frontend_mlir": {
       "env": "AME_FRONTEND_LLVM",
       "version": "24.0.0git",
-      "source_commit": null,
-      "acquisition": "provide a verified, separately obtained development prefix; no matching public asset verified",
+      "source_url": "https://github.com/RuyiAI-Stack/llvm-project",
+      "source_commit": "3845a20590afedfbece4d000f97a6cfbbea3bf43",
+      "source_commit_note": "buddy-mlir release/v0.1.0 的发布提交 2860a0e135966387e22c48e61105c99a824ef7fe 记录的 llvm 子模块指针。安装包的 VCSRevision.h 不含源码提交，二进制与这个提交的对应关系来自发布仓库的记录。",
+      "release_asset_url": "https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.0/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.gz",
+      "release_asset_size": 1609674670,
+      "release_asset_sha256": "fe7a9f3dde466decbfa50fc8f89494dcfc401b31826f8a8b513562aa37edaabd",
+      "acquisition": "official prebuilt asset of buddy-mlir release/v0.1.0: python3 ame-integration/scripts/fetch_llvm.py install frontend_mlir --install <新目录>。2026-12-30 核对：归档所用的安装目录与官方压缩包重新解压的结果逐文件相同（7353 个文件、36 个符号链接），只多一个本地安装标记 .extracted-ok。",
       "config": {
         "mode": "RELEASE",
         "assertions": false,
@@ -130,8 +135,11 @@
       "version": "24.0.0git",
       "source_url": "https://github.com/RuyiAI-Stack/llvm-project",
       "source_commit": "163d6a753b583aa6b216cd54da198e2769d249c6",
+      "source_commit_note": "buddy-mlir release/v0.1.11 的发布提交（即 old 后端 a10fd4d4）记录的 llvm 子模块指针；安装包的 VCSRevision.h 同样不含源码提交。fp 后端 5081aad1 记录的指针是 b6987179e57e3421f3d916ac6303cc691255c129，只多一个 BDLAME 提交；归档的 fp 构建没有用它，构建时 LLVM_DIR、MLIR_DIR 指向的是这一套。",
       "release_asset_url": "https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.11/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst",
+      "release_asset_size": 954208238,
       "release_asset_sha256": "1fe28f9b7286e37b972e804916f705705a5f0a329c10036bab21fd7cbde76657",
+      "acquisition": "official prebuilt asset of buddy-mlir release/v0.1.11: python3 ame-integration/scripts/fetch_llvm.py install buddy_ztt --install <新目录>（.tar.zst，用系统的 libzstd 解压）。2026-12-30 核对：归档所用的安装目录与官方压缩包逐文件相同（7297 个文件、39 个符号链接），没有本地改动。",
       "config": {
         "mode": "RELEASE",
         "assertions": false,
@@ -165,6 +173,8 @@
       "version": "LLD 21.0.0",
       "sha256": "1defc0681850f72285dc0b0cca2c79ccc694d43a9494999adc27a7877617be16",
       "source_commit": null,
+      "source_commit_note": "预编译的 LLVM 21 工具链不记录 LLVM 源码提交（clang --version 只有 21.0.0git）；related_toolchain_gitlink 是分发这个预编译包的仓库提交，不等于 LLVM 源码提交。",
+      "release_archive_sha256": "b789a3addd548e3820d94704f21193f64a6ce8a0d8496bc9f075181a37cf9882",
       "related_toolchain_gitlink": "22c930a6825636cfeb0c3db676d3cf8b57375cfa",
       "related_source_url": "https://github.com/OpenXiangShan/AME_llvm.git"
     }

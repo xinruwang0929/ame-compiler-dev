@@ -20,7 +20,8 @@
 |---|---|
 | 源码可恢复 | **已验证**：公开上游的基线加三个补丁，得到的 TL-003 与原始提交**哈希完全相同**（`07397f10…`） |
 | 本机独立编译 | **已验证**：用同一份源码树独立构建前端，两个算子的各阶段产物与归档逐字节相同 |
-| 全新机器复现 | **未验证**：前端 LLVM 开发包的公开来源没有落实，子模块的联网检出等步骤没有在其它机器上跑通 |
+| LLVM 工具链 | **已验证**：两套 LLVM 都是 Buddy-MLIR 官方发布的预编译包（release/v0.1.0、release/v0.1.11），重新下载、解压后与现用安装逐文件一致；guest 链接器 LLD 21.0.0 的公开来源也已核对。见 [LLVM-TOOLCHAINS.md](ame-integration/docs/LLVM-TOOLCHAINS.md) |
+| 全新机器复现 | **未验证**：没有在另一台机器上从零安装全部依赖并完整编译；LLVM 和 LLD 的源码重建没有验证 |
 
 各步骤的验证记录见 [VALIDATION.md](ame-integration/docs/VALIDATION.md)。
 
@@ -84,10 +85,13 @@ ame-compiler-dev/
     ├── README.md                  构建与编译的详细指南
     ├── CHANGELOG.md               集成记录
     ├── versions.yaml              全部依赖的固定提交、哈希和配置
+    ├── toolchains.lock.json        两套 LLVM 和 guest 链接器的官方地址、大小、SHA-256 与验证状态
     ├── patches/                   TL-001.patch、TL-002.patch、TL-003.patch
     ├── scripts/
     │   ├── bootstrap-upstream.py  从公开上游的基线恢复优化后的 TileLang 源码
     │   ├── build.py               doctor、inspect-llvm、frontend、buddy、register-buddy
+    │   ├── fetch_llvm.py          下载、校验、安装官方 LLVM 包，并与已有安装逐文件比较
+    │   ├── check_toolchains.py    检查三个工具链变量和交叉污染
     │   ├── compile.py             TileLang → Linalg → AME → LLVM IR → Ztt 汇编 → ELF
     │   ├── export_tilelang.py     前端导出（记录实际加载的库）
     │   ├── ame_ops.py             Ztt v0.6 指令清单与静态统计
@@ -100,48 +104,94 @@ ame-compiler-dev/
     ├── env/                       环境变量模板与 Python 依赖版本清单
     ├── reports/                   TL-001/002/003、BUDDY-001、BUDDY-002、BUDDY-RCA-001 摘要
     ├── results/                   BUDDY-002 的周期与数值结果、RCA 指标表
-    └── docs/                      验证记录、依赖身份、第三方材料、发布记录
+    └── docs/                      验证记录、LLVM 工具链说明、依赖身份、第三方材料、发布记录
 ```
 
 ## 6. 环境及版本依赖
 
 | 组件 | 版本 | 获取方式 |
 |---|---|---|
-| 主机 | 归档实验：Ubuntu 24.04 x86_64、CPython 3.12.3、GCC 13.3.0、CMake 3.28.3、Ninja 1.11.1；另需 Git、rsync、zlib 开发文件、Python 开发头文件、Cython、z3-solver | 系统包管理器 |
+| 主机 | 归档实验：Ubuntu 24.04 x86_64、CPython 3.12.3、GCC 13.3.0、CMake 3.28.3、Ninja 1.11.1；另需 Git、rsync、curl、系统 libzstd（取得 LLVM 包用）、zlib 开发文件、Python 开发头文件、Cython、z3-solver | 系统包管理器 |
 | TileLang-RISCV | 基线 `23984e73…` + TL-003 `07397f10…` | 第 8 节的恢复脚本（上游 https://github.com/RuyiAI-Stack/tilelang-riscv ） |
 | 子模块 `3rdparty/tvm`、`3rdparty/TileKernels` | `882a7748…`、`36d9e45d…` | `git submodule update`；其余三个子模块本流程不需要 |
 | Buddy-MLIR（浮点） | `5081aad1e32ed9f5ebf96f30565b73f3c4c4eecb` | https://github.com/buddy-compiler/buddy-mlir ，检出到该提交后构建 |
 | Buddy-MLIR（旧版，对照） | `a10fd4d4be34a49c89d5cbf52f158c7284cbac0d` | 同上 |
-| Buddy 使用的 LLVM/MLIR | 24.0.0git，源码提交 `163d6a75…`，目标 RISCV/NVPTX/AMDGPU/X86 | [官方发布资产](https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.11/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst)，SHA-256 以 [versions.yaml](ame-integration/versions.yaml) 为准 |
-| 前端构建使用的 LLVM/MLIR | 24.0.0git，目标 RISCV/X86 的开发包；**源码提交未能确定，公开来源未落实** | 需要从可信渠道取得同一开发包，并用脚本核对指纹 |
-| guest 链接器（可选） | LLD 21.0.0 | 随 https://github.com/OpenXiangShan/AME_gem5 的工具链；只生成到目标文件时不需要 |
+| Buddy 使用的 LLVM/MLIR（新旧两版共用） | 24.0.0git；Buddy-MLIR release/v0.1.11 的 LLVM 包，带 Ztt v0.6 的 `xame`，发布记录的源码指针 `163d6a753b583aa6b216cd54da198e2769d249c6`，目标 RISCV/NVPTX/AMDGPU/X86 | [官方发布资产](https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.11/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst)，SHA-256 `1fe28f9b7286e37b972e804916f705705a5f0a329c10036bab21fd7cbde76657`；`fetch_llvm.py install buddy_ztt` 下载、校验并解压到新目录 |
+| 前端构建使用的 LLVM/MLIR | 24.0.0git，目标 RISCV/X86；Buddy-MLIR release/v0.1.0 的 LLVM 包，发布记录的源码指针 `3845a20590afedfbece4d000f97a6cfbbea3bf43` | [官方发布资产](https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.0/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.gz)，SHA-256 `fe7a9f3dde466decbfa50fc8f89494dcfc401b31826f8a8b513562aa37edaabd`；`fetch_llvm.py install frontend_mlir` 下载、校验并解压到新目录 |
+| guest 链接器（可选） | LLD 21.0.0 | [OpenXiangShan/AME_llvm@22c930a6](https://github.com/OpenXiangShan/AME_llvm/tree/22c930a6825636cfeb0c3db676d3cf8b57375cfa) 的预编译工具链，随 https://github.com/OpenXiangShan/AME_gem5 分发；不是 v0.1.11 包里的 LLD 24。只生成到目标文件时不需要 |
 | Python 包 | apache-tvm-ffi 0.1.9、torch 2.9.1+cu130、NumPy 2.5.4、z3-solver 4.15.4.0、Cython 3.3.0 等 | 见 [env/](ame-integration/env/) 下的版本清单 |
 
-**两套 LLVM 显示版本相同，但不是同一个安装**：构建目标、CMake 配置和二进制哈希都不同。不要因为都是 `24.0.0git` 就合并它们。各自的指纹和依据见 [LLVM-and-gem5.md](ame-integration/docs/LLVM-and-gem5.md)。
+**两套 LLVM 显示版本相同，但不是同一个安装**：构建目标、CMake 配置和二进制哈希都不同。不要因为都是 `24.0.0git` 就合并它们：前端包不识别 `+xame`，不能拿去做后端。安装、核对和逐项差异见 [LLVM-TOOLCHAINS.md](ame-integration/docs/LLVM-TOOLCHAINS.md)，各自的指纹和依据见 [LLVM-and-gem5.md](ame-integration/docs/LLVM-and-gem5.md)。guest 链接器是另一份预编译工具链，它的 LLVM 源码提交没有确定。新版 Buddy 源码记录的 llvm 子模块指针是 `b6987179…`，与实验实际使用的 `163d6a75…` 包不是同一个版本（相差一个 BDLAME 提交、27 个文件）；实验没有用它，新旧两版 Buddy 都链接 release/v0.1.11 的包。
 
 ## 7. Quick Start 快速开始
 
+下面的命令都在仓库根目录执行，脚本和参数与仓库里的脚本一致。**全新机器上从第 1 步做到第 10 步还没有验证**；每一步已经验证到什么程度见本节末尾的表。
+
 ```bash
-# 1. 用公开的 HTTPS 地址克隆（不需要任何 GitHub 账号）
+# 1. 克隆公开仓库（HTTPS，不需要 GitHub 账号）
 git clone https://github.com/xinruwang0929/ame-compiler-dev.git
 cd ame-compiler-dev
 
-# 2. 准备环境变量（按本机的工具链路径修改）
-cp ame-integration/env/local.env.example ame-integration/env/local.env
-source ame-integration/env/local.env
+# 准备：环境变量和 Python 环境
+cp ame-integration/env/local.env.example ame-integration/env/local.env   # local.env 被 Git 忽略；按本机情况改路径
+source ame-integration/env/local.env        # 至少核对 AME_PYTHON、AME_FRONTEND_LLVM、AME_ZTT_LLVM、AME_TILELANG_SRC
+python3.12 -m venv "$AME_WORK_ROOT/venv"    # AME_PYTHON 指向这个解释器；需要系统的 python3-venv
+"$AME_PYTHON" -m pip install -r ame-integration/env/requirements-runtime.txt   # torch 的 cu130 版本需要你自己的包源，见清单里的注释
 
-# 3. 从公开上游取得基线并应用三个补丁
-python3 -B ame-integration/scripts/bootstrap-upstream.py --dest "$AME_TILELANG_SRC"   # 可加 --submodules
+# 2 和 3. 从公开上游恢复基线并应用 TL-001/002/003 补丁，同时检出两个必需的子模块
+python3 -B ame-integration/scripts/bootstrap-upstream.py --dest "$AME_TILELANG_SRC" --submodules
+git -C "$AME_TILELANG_SRC" rev-parse tl003    # 07397f10d96685fac3f2f7b1ae95e8472b155ce1
 
-# 4. 取得构建前端所需的两个子模块（上一步没加 --submodules 时）
-git -C "$AME_TILELANG_SRC" submodule update --init -- 3rdparty/tvm 3rdparty/TileKernels
-git -C "$AME_TILELANG_SRC/3rdparty/tvm" submodule update --init --recursive
+# 4 和 5. 两套 LLVM：从 Buddy-MLIR 官方 Release 下载、校验 SHA-256 并解压到新目录
+# （压缩文件加解压目录共约 13 GiB；两个包分工不同，不能互相替代，见第 6 节）
+python3 -I ame-integration/scripts/fetch_llvm.py install frontend_mlir --install "$AME_FRONTEND_LLVM"
+python3 -I ame-integration/scripts/fetch_llvm.py install buddy_ztt --install "$AME_ZTT_LLVM"
 
-# 5. 只读检查：源码提交、依赖状态、两套 LLVM 的指纹、Buddy 工具和链接器
+# 6. guest 链接器（可选）：只有生成 ELF 时需要。取得 LLD 21.0.0 并让 AME_LD_LLD 指向它，
+#    见 ame-integration/docs/LLVM-TOOLCHAINS.md 第 4 节；只编译到汇编和目标文件时跳过
+
+# 7. 检查工具链和环境（只读）：三个变量是否指向锁定的工具链，环境里有没有串用，源码和依赖是否就位
+python3 -B ame-integration/scripts/check_toolchains.py
 python3 -B ame-integration/scripts/build.py doctor
+
+# 9 之前要准备 Buddy 的三个工具（buddy-opt、buddy-translate、buddy-llc），本仓库不分发它们。
+# 新版 Buddy 从固定提交构建（需要 AME_FLATC 指向 flatc 2.0.8）；这条路径没有实跑过
+git clone https://github.com/buddy-compiler/buddy-mlir.git "$AME_BUDDY_FP_SRC"
+git -C "$AME_BUDDY_FP_SRC" checkout --detach 5081aad1e32ed9f5ebf96f30565b73f3c4c4eecb
+python3 -B ame-integration/scripts/build.py buddy fp --jobs 2
+#    已有与归档逐字节相同的三个工具时，改为登记（脚本逐个核对 SHA-256）：
+#    python3 -B ame-integration/scripts/build.py register-buddy fp "<含三个工具的 bin 目录>"
+
+# 8. 构建前端：从 $AME_TILELANG_SRC 构建到 $AME_WORK_ROOT/frontend（665 步；本机 2 路并行 39 分钟）
+python3 -B ame-integration/scripts/build.py frontend --jobs 2
+
+# 9. 运行算子编译流程（p0）：TileLang → Linalg → AME → LLVM IR → Ztt 汇编、目标文件和反汇编
+python3 -B ame-integration/scripts/compile.py --backend fp --op pre_split_mixes --out runs/split-fp
+python3 -B ame-integration/scripts/compile.py --backend fp --op pre_big_fuse --out runs/fuse-fp
+
+# 10. 检查浮点 AME 指令（输出在 $AME_WORK_ROOT/runs/split-fp）
+grep -c -E 'ame\.[a-z]' "$AME_WORK_ROOT/runs/split-fp/kernel.ame.mlir"                 # AME 操作 → 13
+grep -n -E 'ame\.(mmul\.ew|madd\.ew)' "$AME_WORK_ROOT/runs/split-fp/kernel.ame.mlir"   # 浮点计算：mmul.ew、madd.ew 各 1 处
 ```
 
-脚本把所有构建、输入和输出放在 `AME_WORK_ROOT`（默认仓库下的 `.ame-work/`，已被忽略），不覆盖已有目录。完整的环境说明（Python 环境、Buddy 的取得或构建、LLVM 的取得）见[详细指南](ame-integration/README.md)。
+脚本把构建、输入和输出都放在 `AME_WORK_ROOT`（默认仓库下的 `.ame-work/`，已被忽略），输出目录必须是新的，脚本不覆盖已有成果；`--out runs/split-fp` 这样的相对路径以 `AME_WORK_ROOT` 为基准。更细的说明见[详细指南](ame-integration/README.md)（Python 环境、Buddy、ELF 的生成）和 [LLVM-TOOLCHAINS.md](ame-integration/docs/LLVM-TOOLCHAINS.md)（两套 LLVM 的取得、核对和分工）；检查指令的完整办法见第 10 节。
+
+| 步骤 | 已验证的部分 | 未验证的部分 |
+|---|---|---|
+| 1 克隆 | 匿名 HTTPS 克隆 | — |
+| 2、3 恢复源码、应用补丁 | 用公开上游的基线加三个补丁，得到的三个提交与原始提交哈希相同；`--submodules` 的完整检出 | — |
+| 准备 Python 环境 | 归档实验用的是已有的包 | 在全新机器上按清单安装 |
+| 4 前端 LLVM | 从官方地址下载、校验、解压；与归档所用的安装逐文件一致；TileLang 的 CMake 配置能识别新解压的目录 | 在另一台机器上执行 |
+| 5 后端 LLVM | 用官方压缩包安装；与归档所用的安装逐文件一致；压缩包的 SHA-256 与 GitHub API 相同 | 重新下载（本轮复用了已有的压缩包） |
+| 6 LLD | 二进制与公开仓库里的预编译包相同 | 取得命令没有重新执行 |
+| 7 检查 | 8 种环境下的结果符合设计 | — |
+| Buddy | 用已有的三个工具登记后完成编译 | `build.py buddy` 从源码构建 |
+| 8 构建前端 | 本机独立构建，两个算子的各阶段产物与归档逐字节相同 | 全新机器 |
+| 9 编译算子 | 同上 | 全新机器 |
+| 10 检查 AME 指令 | 归档的运行里三个层次都是 13 条 | — |
+| 端到端 | — | **全新环境完整编译复现：未验证** |
+
+对应的记录在 [VALIDATION.md](ame-integration/docs/VALIDATION.md) 第 3–5 节（本机独立编译）、第 10 节（公开发布验证）和第 11 节（LLVM 工具链）。
 
 ## 8. 自动恢复 TileLang 源码
 
@@ -172,6 +222,7 @@ git -C "$AME_TILELANG_SRC" rev-parse tl003    # 应为 07397f10d96685fac3f2f7b1a
 ```bash
 # 前端：从 $AME_TILELANG_SRC 构建到 $AME_WORK_ROOT/frontend（665 步；本机 2 路并行 39 分钟）
 python3 -B ame-integration/scripts/build.py frontend --jobs 2
+python3 -B ame-integration/scripts/build.py frontend --configure-only   # 只做 CMake 配置并核对找到的 LLVM，不编译
 
 # Buddy：登记已有的三个工具（逐个核对与归档相同的 SHA-256），或从固定提交构建
 python3 -B ame-integration/scripts/build.py register-buddy fp "<含 buddy-opt、buddy-translate、buddy-llc 的 bin 目录>"
@@ -266,8 +317,8 @@ git diff tl003..feature/my-plan-b -- src/ testing/
 
 ## 14. 当前限制及待解决问题
 
-1. **全新机器复现未验证**：前端 LLVM 开发包的公开来源未落实；经 GitHub 地址的完整克隆、子模块的联网检出没有在其它机器上跑通；Python 依赖只有直接版本，没有完整哈希锁。
-2. 两套 LLVM 是否可以统一没有验证。
+1. **全新机器复现未验证**：没有在另一台机器上从零安装全部依赖并完整编译；Python 依赖只有直接版本，没有完整哈希锁。两套 LLVM 的公开来源、下载和安装内容已核对（[LLVM-TOOLCHAINS.md](ame-integration/docs/LLVM-TOOLCHAINS.md)）。
+2. 没有从源码重建 LLVM 或 LLD；用 release/v0.1.11 的 LLVM 包构建前端是否得到相同输出也没有验证。两套 LLVM 按设计分开使用，不合并。
 3. `pre_big_fuse` 的输入要逐字节复现需要 NumPy 2.3.5。
 4. `pre_big_fuse` 的大部分循环没有被前端结构化成 Linalg；新版 Buddy 不支持 `exp`、`divf` 的映射。
 5. 浮点 AME 路径目前比标量慢约 18%（N512 个案），后端优化尚未开展。

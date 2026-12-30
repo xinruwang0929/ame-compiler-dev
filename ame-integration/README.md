@@ -2,7 +2,7 @@
 
 本仓库保存三次前端修改的补丁、从上游固定基线恢复源码的脚本，以及与上游 Buddy-MLIR 对接的编译配方；不含 TileLang-RISCV 的源码和 Git 历史（方案 B）。目的：比较前端优化、观察 Linalg/AME/LLVM IR 的变化、生成面向 Ztt v0.6 的汇编和 guest ELF。**不是低延迟 AME 实现，也不分发仿真环境。**
 
-**当前状态（2026-12-30）**：仓库已公开。源码恢复已验证：公开上游的基线加三个补丁，得到的三个提交与原始提交哈希完全相同。本机独立编译已在同一份源码树（tree `edb23546…`）上完成：不使用原研究工程的任何前端产物、算子 MLIR、汇编或 ELF，独立构建前端并重新编译两个算子，各阶段与归档逐字节相同，见 [VALIDATION.md](docs/VALIDATION.md)。第三层（全新 Ubuntu 环境）**尚未验证**，缺口列在第 6 节。
+**当前状态（2026-12-30）**：仓库已公开。源码恢复已验证：公开上游的基线加三个补丁，得到的三个提交与原始提交哈希完全相同。本机独立编译已在同一份源码树（tree `edb23546…`）上完成：不使用原研究工程的任何前端产物、算子 MLIR、汇编或 ELF，独立构建前端并重新编译两个算子，各阶段与归档逐字节相同，见 [VALIDATION.md](docs/VALIDATION.md)。两套 LLVM 的公开来源已落实，归档所用的两个安装与官方发行包逐文件相同（[LLVM-TOOLCHAINS.md](docs/LLVM-TOOLCHAINS.md)）。第三层（全新 Ubuntu 环境）**尚未验证**，缺口列在第 6 节。
 
 ```text
 官方 TileKernels 算子 → TileLang/TVM TIR → TileLang-RISCV 通用 MLIR
@@ -23,7 +23,7 @@
 
 ## 2. 环境和依赖
 
-- **主机**：归档实验使用 Ubuntu 24.04 x86_64（WSL）、CPython 3.12.3、GCC 13.3.0、CMake 3.28.3、Ninja 1.11.1。需要 C/C++ 工具链、Python 3.12 开发头文件、Git、rsync、zlib 开发文件、Python 包 Cython 和 z3-solver（含 C++ 头文件和库）。完整前端构建 665 步，本机 2 路并行实测 39 分钟，单个编译进程峰值内存约 2 GB。RISC-V 代码由 LLVM 交叉生成，不需要 RISC-V 主机，也不用 CUDA/ROCm/Metal。
+- **主机**：归档实验使用 Ubuntu 24.04 x86_64（WSL）、CPython 3.12.3、GCC 13.3.0、CMake 3.28.3、Ninja 1.11.1。需要 C/C++ 工具链、Python 3.12 开发头文件、Git、rsync、curl、系统 libzstd（取得 LLVM 包用）、zlib 开发文件、Python 包 Cython 和 z3-solver（含 C++ 头文件和库）。完整前端构建 665 步，本机 2 路并行实测 39 分钟，单个编译进程峰值内存约 2 GB。RISC-V 代码由 LLVM 交叉生成，不需要 RISC-V 主机，也不用 CUDA/ROCm/Metal。
 - **TileLang 源码**：用 `scripts/bootstrap-upstream.py` 从公开上游的固定基线加 [patches/](patches/) 恢复到独立目录，并用 `AME_TILELANG_SRC` 指向它（见下面的命令）。
 - **依赖子模块**（`git submodule update --init -- 3rdparty/tvm 3rdparty/TileKernels`，再对 `3rdparty/tvm` 执行 `git submodule update --init --recursive`）：
 
@@ -36,32 +36,41 @@
 | `3rdparty/composable_kernel` | https://github.com/ROCm/composable_kernel | `b38bb492a1a55b5abb0c345962143c0f9c482cfb` | 不需要 | 本机未检出 |
 
 `build.py` 对前两项逐个核对：做了 git 检出时要求 HEAD 等于固定提交、嵌套子模块也在固定版本；只复制了目录内容时要求与 [versions.yaml](versions.yaml) 记录的内容指纹逐文件相同。官方算子文件还要与记录的 SHA-256 相同。输入基准结构的来源是 TileKernels 的另一个提交 `c1cf914a…`，它不替代算子源码版本。
-- **两套 LLVM/MLIR 24.0.0git**：都通过环境变量给出含 `bin/llvm-config` 的安装根，脚本会核对版本、构建 targets 和 20 个样本文件的 SHA-256。
+- **两套 LLVM/MLIR 24.0.0git**：都通过环境变量给出含 `bin/llvm-config` 的安装根，脚本会核对版本、构建 targets 和 20 个样本文件的 SHA-256。两者都是 Buddy-MLIR 的官方预编译包，用 `scripts/fetch_llvm.py install` 下载、校验并解压到新目录；来源、命令和两套包的差异见 [LLVM-TOOLCHAINS.md](docs/LLVM-TOOLCHAINS.md)。
 
 | 用途 | 变量 | 归档使用的安装 | 来源与获取 |
 |---|---|---|---|
-| 构建 TileLang 前端 | `AME_FRONTEND_LLVM` | RISCV/X86 目标、Release、静态、assertions OFF 的开发包（约 5 GB） | **取得方式未落实**：版本头没有源码提交，本机没有可核实的公开下载地址。需要从获准渠道取得同一开发包并比对指纹；不能换成下面的包或普通发行版 |
-| 构建 Buddy，以及 clang、llvm-mc、llvm-objdump | `AME_ZTT_LLVM` | Buddy `release/v0.1.11` 配套的 LLVM 包（RISCV/NVPTX/AMDGPU/X86，约 5.8 GB），对应源码提交 `163d6a753b583aa6b216cd54da198e2769d249c6` | [官方发布资产](https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.11/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst)，SHA-256 `1fe28f9b7286e37b972e804916f705705a5f0a329c10036bab21fd7cbde76657`；解包后先 `sha256sum` 核对压缩包 |
-| guest ELF 链接 | `AME_LD_LLD` | LLD **21.0.0**（AME_gem5 配套工具链，SHA-256 前缀 `1defc0681850`） | 随 [AME_gem5](https://github.com/OpenXiangShan/AME_gem5) 的 `toolchain/install/bin/ld.lld`；不做 ELF 时不需要 |
+| 构建 TileLang 前端 | `AME_FRONTEND_LLVM` | Buddy `release/v0.1.0` 的 LLVM 包：RISCV/X86、Release、静态、assertions OFF（约 5 GB）；发布记录的源码指针 `3845a20590afedfbece4d000f97a6cfbbea3bf43` | [官方发布资产](https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.0/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.gz)，SHA-256 `fe7a9f3dde466decbfa50fc8f89494dcfc401b31826f8a8b513562aa37edaabd`；`python3 -I ame-integration/scripts/fetch_llvm.py install frontend_mlir --install <新目录>` 自动下载、校验、解压。归档所用安装与官方包逐文件相同。不要换成下面的包或普通发行版：用 v0.1.11 的包构建前端是否得到相同输出没有验证 |
+| 构建 Buddy，以及 clang、llvm-mc、llvm-objdump | `AME_ZTT_LLVM` | Buddy `release/v0.1.11` 配套的 LLVM 包（RISCV/NVPTX/AMDGPU/X86，约 5.8 GB），对应源码提交 `163d6a753b583aa6b216cd54da198e2769d249c6` | [官方发布资产](https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.11/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst)，SHA-256 `1fe28f9b7286e37b972e804916f705705a5f0a329c10036bab21fd7cbde76657`；`python3 -I ame-integration/scripts/fetch_llvm.py install buddy_ztt --install <新目录>` 自动校验并用系统 libzstd 解压。归档所用安装与官方包逐文件相同 |
+| guest ELF 链接 | `AME_LD_LLD` | LLD **21.0.0**（AME_gem5 配套工具链，SHA-256 前缀 `1defc0681850`） | 来自 [OpenXiangShan/AME_llvm@22c930a6](https://github.com/OpenXiangShan/AME_llvm/tree/22c930a6825636cfeb0c3db676d3cf8b57375cfa) 的预编译工具链，随 [AME_gem5](https://github.com/OpenXiangShan/AME_gem5) 的 `toolchain/install/bin/ld.lld`；取得命令见 [LLVM-TOOLCHAINS.md](docs/LLVM-TOOLCHAINS.md) 第 4 节。不做 ELF 时不需要 |
 
-两套 24.0.0git 的工具和库哈希不同、构建 targets 不同，不是同一个安装换了目录；前端开发包的源码提交未能确定，所以不能断定它们是同一源码的两种构建。上游文档的做法是前端也使用 Buddy 发布的 LLVM 包，本归档实验没有这样做，两种做法是否产生相同的前端输出**未验证**。依据见 [身份核对](docs/LLVM-and-gem5.md)。
+两套 24.0.0git 来自 Buddy 的两个不同发布（`release/v0.1.0` 和 `release/v0.1.11`），源码指针、构建 targets、工具和库都不同，不是同一个安装换了目录；前端包不识别 `+xame`，不能拿去做后端。上游文档和 CI 的做法就是前端使用 `release/v0.1.0` 这一份，与归档实验相同；换成 `release/v0.1.11` 的包构建前端是否产生相同的前端输出**未验证**。取得、核对和逐项差异见 [LLVM-TOOLCHAINS.md](docs/LLVM-TOOLCHAINS.md)，依据见 [身份核对](docs/LLVM-and-gem5.md)。
 - **Buddy-MLIR**（https://github.com/buddy-compiler/buddy-mlir，源码无自主修改）：新版 `5081aad1e32ed9f5ebf96f30565b73f3c4c4eecb`（[PR #1149](https://github.com/buddy-compiler/buddy-mlir/pull/1149)，浮点 AME）；旧版 `a10fd4d4be34a49c89d5cbf52f158c7284cbac0d`（`release/v0.1.11`，只作对照）。不要换成上游 HEAD。两种取得方式：
   1. **使用已有的三个工具**（本机验证采用）：`python3 -B ame-integration/scripts/build.py register-buddy fp <含 buddy-opt、buddy-translate、buddy-llc 的 bin 目录>`。脚本逐个核对与归档相同的 SHA-256，再复制到工作目录；不需要 flatc。
-  2. **从固定提交构建**：`git clone` 后 `git checkout --detach <提交>`，设置 `AME_BUDDY_FP_SRC`（或 `AME_BUDDY_OLD_SRC`）和 `AME_FLATC`（flatc 2.0.8），执行 `python3 -B ame-integration/scripts/build.py buddy fp --jobs 2`。**这条构建路径本轮没有实跑。** 新版源码里的 llvm 子模块指针是 `b6987179…`，实验用的是上面的 `163d6a75…` 包，**不要初始化新版 Buddy 的 llvm 子模块来替代它**。
+  2. **从固定提交构建**：`git clone` 后 `git checkout --detach <提交>`，设置 `AME_BUDDY_FP_SRC`（或 `AME_BUDDY_OLD_SRC`）和 `AME_FLATC`（flatc 2.0.8），执行 `python3 -B ame-integration/scripts/build.py buddy fp --jobs 2`。**这条构建路径没有实跑过。** 新版源码里的 llvm 子模块指针是 `b6987179…`，与实验实际使用的 `163d6a75…` 包相差一个 BDLAME 提交（27 个文件）；新旧两版 Buddy 都用这个包构建，**不要初始化新版 Buddy 的 llvm 子模块来替代它**。
 - **Python**：新建自己的 Python 3.12 虚拟环境，按 [运行时直接版本清单](env/requirements-runtime.txt) 安装；它不是带哈希的完整依赖锁。归档环境的直接依赖版本为 apache-tvm-ffi 0.1.9、torch 2.9.1+cu130、NumPy 2.5.4、z3-solver 4.15.4.0、Cython 3.3.0。`AME_PYTHON` 指向这个解释器；纯编译和数值参考不需要 GPU。不要复用别的工程的虚拟环境或 `.pth` 文件。
 - **测试输入**：用 [inputs/generate.py](inputs/generate.py) 重新生成，脚本按 manifest 核对每个张量的字节数和 SHA-256。`pre_split_mixes` N512 用 NumPy 2.5.4 生成的张量与归档逐字节相同；`pre_big_fuse` N512/H4096 的 `gemm_out_mul` 与归档的 NumPy **2.3.5** 结果相差最低位（最大约 1.2e-8），要逐字节复现归档输入需要 NumPy 2.3.5（[造数环境清单](env/requirements-input.txt)），或使用已有的归档输入。
 
-以下命令在仓库根目录执行。`local.env` 被 Git 忽略。
+以下命令在仓库根目录执行。`local.env` 被 Git 忽略。全新机器上按这些命令从零走通还没有验证，逐步的验证范围见仓库根目录 README 第 7 节。
 
 ```bash
 cp ame-integration/env/local.env.example ame-integration/env/local.env   # 按本机路径填写
 source ame-integration/env/local.env
 
-# 源码：公开上游基线 23984e73 + 三个补丁 → 与原始 TL-001/002/003 哈希相同的提交和标签
-python3 -B ame-integration/scripts/bootstrap-upstream.py --dest "$AME_TILELANG_SRC"
-# 两个必需的子模块（在恢复出的源码目录里）
-git -C "$AME_TILELANG_SRC" submodule update --init -- 3rdparty/tvm 3rdparty/TileKernels
-git -C "$AME_TILELANG_SRC/3rdparty/tvm" submodule update --init --recursive
+# Python 3.12 环境（AME_PYTHON 指向它）；torch 的 cu130 版本需要你自己的包源，见清单里的注释
+python3.12 -m venv "$AME_WORK_ROOT/venv"
+"$AME_PYTHON" -m pip install -r ame-integration/env/requirements-runtime.txt
+
+# 两套 LLVM：从官方 Release 下载、校验并解压到 local.env 里填的新目录（目录已存在时跳过，脚本不覆盖）
+python3 -I ame-integration/scripts/fetch_llvm.py install frontend_mlir --install "$AME_FRONTEND_LLVM"
+python3 -I ame-integration/scripts/fetch_llvm.py install buddy_ztt --install "$AME_ZTT_LLVM"
+python3 -B ame-integration/scripts/check_toolchains.py       # 三个工具链变量是否正确，环境里有没有串用
+
+# 源码：公开上游基线 23984e73 + 三个补丁 → 与原始 TL-001/002/003 哈希相同的提交和标签；
+# --submodules 同时检出两个必需的子模块（也可以按上一条的说明手工检出）
+python3 -B ame-integration/scripts/bootstrap-upstream.py --dest "$AME_TILELANG_SRC" --submodules
+
+# 新版 Buddy 的源码（三个工具的取得见上面的 Buddy 一节；只在生成 ELF 时才需要设置 AME_LD_LLD）
 git clone https://github.com/buddy-compiler/buddy-mlir.git "$AME_BUDDY_FP_SRC"
 git -C "$AME_BUDDY_FP_SRC" checkout --detach 5081aad1e32ed9f5ebf96f30565b73f3c4c4eecb
 
@@ -76,9 +85,10 @@ python3 -B ame-integration/scripts/build.py doctor
 ```bash
 # 前端：从 $AME_TILELANG_SRC 指向的源码构建（665 步）
 python3 -B ame-integration/scripts/build.py frontend --jobs 2
-# Buddy：已有工具（见上）或从源码构建
+# Buddy：已有工具（见上）或从源码构建（后者没有实跑过）
 python3 -B ame-integration/scripts/build.py register-buddy fp "<已有 Buddy 的 bin 目录>"
 python3 -B ame-integration/scripts/build.py register-buddy old "<已有旧版 Buddy 的 bin 目录>"   # 可选，仅对照
+python3 -B ame-integration/scripts/build.py buddy fp --jobs 2          # 从源码构建；需要 AME_BUDDY_FP_SRC 和 AME_FLATC
 
 # 编译到 Ztt 汇编、目标文件和反汇编；不需要输入二进制和链接器
 python3 -B ame-integration/scripts/compile.py --backend fp --op pre_split_mixes --out runs/split-fp
@@ -86,7 +96,7 @@ python3 -B ame-integration/scripts/compile.py --backend fp --op pre_big_fuse   -
 python3 -B ame-integration/scripts/compile.py --backend old --op pre_split_mixes --out runs/split-old   # 可选，旧版 Buddy 对照
 ```
 
-[构建入口](scripts/build.py)的前端参数来自归档：Release、GCC/G++、`TILELANG_RISCV_MLIR_MODE=ON`、`TILELANG_RISCV_LLVM_ROOT` 指向前端开发包、`LLVM_DIR`/`MLIR_DIR` 由 CMake 从它解析；开启 Z3/PyPI Z3，关闭 CUDA、ROCm、Metal、libbacktrace；目标 `tilelang` 和 `tilelang_cython_wrapper`。它从不带 `.git` 的源码镜像配置，避免 CMake 自动更新其它子模块；集成目录和任何既有构建产物不进入镜像。Buddy 的参数与归档一致：Ninja、Release、`LLVM_ENABLE_ASSERTIONS=ON`、`LLVM_DIR`/`MLIR_DIR` 指向 Ztt LLVM 包、关闭 Buddy tests 与 Python 包、`BUDDY_PACKAGE_VERSION=0.1.11`、`FLATC_EXECUTABLE`、RPATH `$ORIGIN/../lib`，新版另外把同时进行的链接数限制为 1。构建或登记后在工作目录写 `identity.json`，记录提交、CMake 参数、实际 LLVM 指纹和产物哈希。
+[构建入口](scripts/build.py)的前端参数来自归档：Release、GCC/G++、`TILELANG_RISCV_MLIR_MODE=ON`、`TILELANG_RISCV_LLVM_ROOT` 指向前端开发包、`LLVM_DIR`/`MLIR_DIR` 由 CMake 从它解析；开启 Z3/PyPI Z3，关闭 CUDA、ROCm、Metal、libbacktrace；目标 `tilelang` 和 `tilelang_cython_wrapper`。它从不带 `.git` 的源码镜像配置，避免 CMake 自动更新其它子模块；集成目录和任何既有构建产物不进入镜像。Buddy 的参数与归档一致：Ninja、Release、`LLVM_ENABLE_ASSERTIONS=ON`、`LLVM_DIR`/`MLIR_DIR` 指向 Ztt LLVM 包、关闭 Buddy tests 与 Python 包、`BUDDY_PACKAGE_VERSION=0.1.11`、`FLATC_EXECUTABLE`、RPATH `$ORIGIN/../lib`，新版另外把同时进行的链接数限制为 1。构建或登记后在工作目录写 `identity.json`，记录提交、CMake 参数、实际 LLVM 指纹、CMake 实际找到的 LLVM 和产物哈希；配置日志里的 LLVM 与 `AME_FRONTEND_LLVM` 不同时脚本直接报错。只想确认新取得的 LLVM 能被识别时，用 `python3 -B ame-integration/scripts/build.py frontend --configure-only`：只做 CMake 配置和这项核对，不编译。
 
 [编译入口](scripts/compile.py)的 p0 流程：
 
@@ -168,4 +178,4 @@ python3 -B ame-integration/scripts/compare-runs.py "$AME_WORK_ROOT/runs/split-fp
 |---|---|
 | 第一层：源码可恢复 | **已验证**。上游基线加三个补丁得到的三个提交与原始 TL-001/002/003 哈希完全相同；在公开上游的基线提交上也复现了 `07397f10…` |
 | 第二层：本机独立编译 | **已验证**（[VALIDATION.md](docs/VALIDATION.md)）。在含同一源码树（tree `edb23546…`）的独立副本里构建前端；两个算子经新版 Buddy 重新编译，各阶段与归档逐字节相同 |
-| 第三层：全新 Ubuntu 环境 | **未验证**。缺口：① 前端 LLVM 开发包的公开来源与源码提交；② guest 链接器 LLD 21.0.0 只知道随 AME_gem5 工具链提供；③ Python 依赖只有直接版本，没有完整哈希锁；④ Buddy 从源码构建的脚本路径未实跑；⑤ `pre_big_fuse` 输入逐字节复现需要 NumPy 2.3.5；⑥ Timing gem5 的历史构建命令缺失（仅影响历史 Timing 周期的精确复现） |
+| 第三层：全新 Ubuntu 环境 | **未验证**。缺口：① 在全新机器上从官方 Release 安装两套 LLVM 和 LLD、构建前端和 Buddy、编译算子的完整流程没有端到端跑通（两套 LLVM 的公开来源和安装内容、LLD 21.0.0 的公开来源已核对，见 [LLVM-TOOLCHAINS.md](docs/LLVM-TOOLCHAINS.md)）；② 从源码重建 LLVM 或 LLD 没有验证；③ Python 依赖只有直接版本，没有完整哈希锁；④ Buddy 从源码构建的脚本路径未实跑；⑤ `pre_big_fuse` 输入逐字节复现需要 NumPy 2.3.5；⑥ Timing gem5 的历史构建命令缺失（仅影响历史 Timing 周期的精确复现） |

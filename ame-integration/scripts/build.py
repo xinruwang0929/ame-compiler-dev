@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""按已归档的 CMake 参数构建发布副本中的编译器，或登记已有的 Buddy 工具。不下载依赖、不启动仿真。"""
+"""按已归档的 CMake 参数构建发布副本中的编译器，或登记已有的 Buddy 工具。不下载依赖、不启动仿真。
+前端可以只做 CMake 配置检查（frontend --configure-only），用于确认新取得的 LLVM 能被 TileLang 的构建识别。"""
 from __future__ import annotations
 
 import argparse
@@ -66,7 +67,8 @@ def check_tilelang(source):
     return {"commit": commit, "tree": git(source, "rev-parse", "HEAD^{tree}"), "submodules": states}
 
 
-def build_frontend(jobs):
+def build_frontend(jobs, configure_only=False):
+    """configure_only=True 时只运行 CMake 配置并核对它找到的前端 LLVM，不编译；结果写到 configure-check.json。"""
     source = tilelang_source()
     root = work_root()
     if root.is_relative_to(source) and root != source / ".ame-work":
@@ -75,7 +77,8 @@ def build_frontend(jobs):
     dev, fingerprints = llvm("frontend_mlir")
     python = frontend_python()
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
-    for name in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH", "LD_PRELOAD", "CMAKE_PREFIX_PATH", "CMAKE_TOOLCHAIN_FILE"):
+    for name in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH", "LD_PRELOAD", "CMAKE_PREFIX_PATH", "CMAKE_TOOLCHAIN_FILE",
+                 "LLVM_DIR", "MLIR_DIR", "Clang_DIR"):   # 前端构建只认 -DTILELANG_RISCV_LLVM_ROOT 指定的那一套 LLVM
         env.pop(name, None)
     env["PATH"] = str(python.parent) + os.pathsep + env["PATH"]
     z3 = invoke(python, "-I", "-B", "-c", "import z3; print(z3.__path__[0])", env=env, capture=True).splitlines()[-1]
@@ -91,6 +94,19 @@ def build_frontend(jobs):
             f"-DZ3_INCLUDE_DIR={z3}/include", f"-DZ3_LIBRARY={z3}/lib/libz3.so"]
     started = time.monotonic()
     invoke("cmake", "-G", "Ninja", "-S", mirror, "-B", cmake, *args, env=env, log=dst / "configure.log")
+    seconds = round(time.monotonic() - started)
+    # CMake 除了 CMake 参数，还会看环境变量 TILELANG_RISCV_LLVM_ROOT 和源码树旁边的目录；以日志里报告的为准。
+    found = [line.split(":", 1)[1].strip() for line in (dst / "configure.log").read_text(encoding="utf-8", errors="replace").splitlines()
+             if "Using LLVM/MLIR toolchain for riscv:" in line]
+    if not found or Path(found[-1]).resolve() != dev:
+        raise ValueError(f"CMake 实际找到的 LLVM/MLIR 是 {found[-1] if found else '（未找到）'}，不是 AME_FRONTEND_LLVM 指定的 {dev}")
+    if configure_only:
+        write_json(dst / "configure-check.json", {**identity, "cmake_flags": args, "frontend_llvm": fingerprints, "frontend_llvm_root": str(dev),
+                                                  "cmake_found_llvm": found[-1], "python": str(python), "z3_lib": z3 + "/lib",
+                                                  "configure_seconds": seconds, "built": False,
+                                                  "mirror_source": "rsync of the checked source without .git (same layout as the archived build)"})
+        print(f"TileLang 的 CMake 配置通过（只配置，没有编译）：{dst}（{seconds} 秒）；CMake 使用的前端 LLVM：{found[-1]}")
+        return
     invoke("cmake", "--build", cmake, "--target", "tilelang", "tilelang_cython_wrapper", "--parallel", str(jobs), env=env, log=dst / "build.log")
     seconds = round(time.monotonic() - started)
     runtime = mirror / "build"                  # 开发布局：tilelang/env.py 到 <源码>/build/{lib,tvm} 找运行库
@@ -101,6 +117,7 @@ def build_frontend(jobs):
     if not {"libtilelang.so", "libtvm.so", "libtvm_ffi.so"} <= products.keys() or not any(n.startswith("tilelang_cython_wrapper") for n in products):
         raise ValueError("没有生成所需的 TileLang、TVM 和 Cython 运行库")
     write_json(dst / "identity.json", {**identity, "cmake_flags": args, "frontend_llvm": fingerprints, "frontend_llvm_root": str(dev),
+                                       "cmake_found_llvm": found[-1],
                                        "products_sha256": products, "python": str(python), "z3_lib": z3 + "/lib", "jobs": jobs, "build_seconds": seconds,
                                        "mirror_source": "rsync of the checked source without .git (same layout as the archived build)"})
     print(f"TileLang 构建完成：{dst}（{seconds} 秒）")
@@ -209,6 +226,9 @@ def main():
         p.add_argument("--jobs", type=int, default=2)
         if name == "buddy":
             p.add_argument("backend", choices=("old", "fp"))
+        else:
+            p.add_argument("--configure-only", action="store_true",
+                           help="只运行 CMake 配置并核对它找到的前端 LLVM，不编译（结果写到 configure-check.json）")
     p = subs.add_parser("register-buddy", help="登记已有的 Buddy 工具（核对哈希后复制到工作目录，不重新构建）")
     p.add_argument("backend", choices=("old", "fp"))
     p.add_argument("tools_dir", help="含有 buddy-opt、buddy-translate、buddy-llc 的 bin 目录")
@@ -226,7 +246,7 @@ def main():
     elif args.jobs < 1:
         parser.error("--jobs 必须是正数")
     elif args.action == "frontend":
-        build_frontend(args.jobs)
+        build_frontend(args.jobs, args.configure_only)
     else:
         build_buddy(args.backend, args.jobs)
 

@@ -1,6 +1,6 @@
 # 独立发布副本的本机编译验证（第二层）
 
-> 第 1–8 节记录在方案 A 的独立副本（`~/ame-compiler-dev-share`）里完成的第二层验证；第 9 节是方案 B 发布目录（`~/ame-compiler-dev-publish`）的源码恢复验证。两处用的源码树相同（tree `edb23546…`）。
+> 第 1–8 节记录在方案 A 的独立副本（`~/ame-compiler-dev-share`）里完成的第二层验证；第 9 节是方案 B 发布目录（`~/ame-compiler-dev-publish`）的源码恢复验证。两处用的源码树相同（tree `edb23546…`）。第 10 节是公开发布验证，第 11 节是 LLVM 工具链的来源核对。
 
 日期 2026-12-30。范围：在发布副本 `ame-compiler-dev-share` 内，用它自己的源码和脚本、只读复用本机已有的工具链，**重新构建前端并重新编译两个官方算子**，再与归档结果逐阶段比较。没有使用原研究工程的任何前端产物、算子 MLIR、汇编或 ELF 作为输入（它们只作为对照的只读参照）；没有重建 LLVM 或 Buddy，没有运行 gem5，没有提交或推送。所有产物在 `.ame-work/`（被 Git 忽略，约 1.4 GB）。
 
@@ -158,6 +158,103 @@ NVIDIA `cuda.h` 在构建中的角色：651 个目标文件里有 **29 个**包�
 
 需要说明的三点：
 
-1. **网络**：本机直连 `github.com` 的 443 端口超时，`api.github.com` 可以直连；Windows 一侧在 `172.26.208.1:7890` 有现成的代理，WSL 里没有配置。本次所有经过 GitHub 的命令都只在单条命令里临时使用这个代理（`HTTPS_PROXY`、`git -c http.proxy=…`），没有修改全局网络或 git 配置，SSL/TLS 证书校验保持开启。匿名是指不使用任何 GitHub 账号凭据；网络路径仍然经过这个代理。不经代理的匿名访问只验证了 `api.github.com` 这一项。
+1. **网络**：验证时这台机器直连 `github.com` 的 443 端口超时，`api.github.com` 可以直连，因此验证过程中使用了本地网络代理改善 GitHub 访问稳定性。代理不属于编译器工具链依赖，使用者可以根据自身网络环境选择是否配置。当时所有经过 GitHub 的命令都只在单条命令里临时使用代理（`HTTPS_PROXY`、`git -c http.proxy=…`），没有修改全局网络或 git 配置，SSL/TLS 证书校验保持开启。匿名是指不使用任何 GitHub 账号凭据；网络路径仍然经过这个代理。不经代理的匿名访问只验证了 `api.github.com` 这一项。
 2. **公开检出的 TVM 与归档所用副本的差别**：归档实验用的 `3rdparty/tvm` 目录副本与固定提交 `882a7748…` 的文件清单一一对应（不含三个在归档里为空的嵌套子模块 `cutlass`、`cutlass_fpA_intB_gemm`、`libflash_attn`），但有 **54 个文件只差换行符**（`zlib/contrib/dotzlib/` 的 53 个文件和一个 `dlpack` 文档，归档副本是 LF、提交里是 CRLF），都与 Linux 下的编译无关。用 `--submodules` 做的完整检出另外包含这三个嵌套子模块，并且保留了可执行位。所以 `versions.yaml` 里的内容指纹只适用于归档布局的目录副本（`build.py` 的 `content` 状态）；git 检出按提交哈希核对（`git` 状态）。
 3. **没有验证的内容**：在公开克隆并完整检出的源码树上重新构建前端和编译算子（第 3–5 节的独立构建用的是归档布局的目录副本，tree 哈希相同，但依赖目录多了三个嵌套子模块）；不经代理的完整克隆；全新机器。实验结果（gem5）没有重新仿真。
+
+## 11. LLVM-REPRO-001：工具链的公开来源与安装内容（2026-12-30）
+
+目的：确定两套 LLVM 和 guest 链接器的公开来源，确认归档所用的安装就是官方发行包，并让其他开发者能从公开地址取得同样的工具链。范围是下载、解压、逐文件比对和轻量测试：没有重建 LLVM 或 LLD，没有重新构建前端或 Buddy（各阶段用的是哪一套工具链，取自第 3–5 节留下的构建和编译记录），没有运行 gem5。环境仍是原来那台 Ubuntu 24.04 x86_64（WSL）机器：Python 3.12.3、CMake 3.28.3、Ninja 1.11.1、G++ 13.3.0、系统 libzstd 1.5.5。操作脚本和取得命令见 [LLVM-TOOLCHAINS.md](LLVM-TOOLCHAINS.md)。
+
+### 11.1 来源
+
+| 工具链 | 官方发布 | 资产（字节数） | SHA-256 | 发布提交 → 它记录的 `llvm` 子模块指针 |
+|---|---|---|---|---|
+| 前端 | buddy-compiler/buddy-mlir `release/v0.1.0`，2026-10-15 发布 | `llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.gz`（1,609,674,670） | `fe7a9f3dde466decbfa50fc8f89494dcfc401b31826f8a8b513562aa37edaabd` | `2860a0e135966387e22c48e61105c99a824ef7fe` → `3845a20590afedfbece4d000f97a6cfbbea3bf43` |
+| 后端 | buddy-compiler/buddy-mlir `release/v0.1.11`，2026-12-07 发布 | `llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst`（954,208,238） | `1fe28f9b7286e37b972e804916f705705a5f0a329c10036bab21fd7cbde76657` | `a10fd4d4be34a49c89d5cbf52f158c7284cbac0d` → `163d6a753b583aa6b216cd54da198e2769d249c6` |
+| guest 链接器 | OpenXiangShan/AME_llvm 的 `ztt-v0.6-dev` 分支，提交 `22c930a6825636cfeb0c3db676d3cf8b57375cfa`（AME_gem5 `6677b2c8…` 的子模块） | `ame_toolchain.tar.gz`，两个分片合并后 116,680,812 | `b789a3addd548e3820d94704f21193f64a6ce8a0d8496bc9f075181a37cf9882` | 不含 LLVM 源码 |
+
+- **两个资产都还在官方 Release 里。** GitHub API 返回的大小和 `digest` 与上表相同。
+- **前端的历史记录链。** 本机留存的 `sources.json`（2026-11-09）记有同一个地址、字节数和 SHA-256；`prepare_toolchain.sh` 用 `sha256sum --check` 校验后 `tar -xzf` 到安装目录并留下 `.extracted-ok`；`toolchain.log` 和 `finish_build.log` 记录了校验 `OK` 和 CMake 使用该目录；上游 TileLang-RISCV 的 CI 工作流使用同一个资产和 SHA-256。
+- **原始压缩包已不在本机**（Windows 和 WSL 两侧都找过），所以从官方地址重新下载：1.5 GiB，下载前磁盘可用 868 GB，经本机现成的代理（见第 10 节），证书校验开启。后端复用本机已有、哈希相同的压缩包，没有重复下载。
+- **源码指针是发布记录，不是从二进制读出的。** 两个包的 `include/llvm/Support/VCSRevision.h` 都没有定义 `LLVM_REVISION`、`LLVM_REPOSITORY`。
+- **新版 Buddy 的指针与实际使用的包不同。** `5081aad1…` 记录的子模块指针是 `b6987179…`，比 `163d6a75…` 多一个 BDLAME 提交（BUDDY-001 保存的差异清单有 27 个文件，不含 `mlir/`）。实验没有用它：新旧 Buddy 的 `CMakeCache.txt` 里 `LLVM_DIR`、`MLIR_DIR` 都是 v0.1.11 的安装，两版的 `buddy-llc`、`buddy-translate` 逐字节相同。两版 Buddy 都没有 `patches/llvm`，发布时没有给 LLVM 另打补丁。
+
+### 11.2 安装内容比对
+
+官方包用 `scripts/fetch_llvm.py install` 解压到独立目录 `~/ame-llvm-repro/`（解压前核对压缩包的大小和 SHA-256，解压后核对条目数量和样本文件指纹），再用 `fetch_llvm.py compare` 与现用安装比对：逐个普通文件计算 SHA-256，逐个符号链接比较目标，另列缺失、额外、类型、可执行位和修改时间。每个角色各做两次，结果相同：一次与新解压的目录比，一次不解压、直接流式读取压缩包比。
+
+| | 前端（release/v0.1.0） | 后端（release/v0.1.11） |
+|---|---|---|
+| 官方包的条目 | 7,353 个文件、36 个符号链接、990 个目录；文件内容合计 5,303,629,334 字节 | 7,297 个文件、39 个符号链接、979 个目录；6,166,697,209 字节 |
+| 普通文件 | 7,353 个全部相同 | 7,297 个全部相同 |
+| 符号链接的目标 | 36 个全部相同 | 39 个全部相同 |
+| 缺失 / 额外 / 类型不同 / 可执行位不同 / 修改时间不同 | 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 / 0 |
+| 单独列出的本地标记 | `.extracted-ok`（0 字节） | 无 |
+| `llvm-config` | 24.0.0git，`RISCV X86`，`--prefix` 等于所在目录 | 24.0.0git，`RISCV NVPTX AMDGPU X86`，`--prefix` 等于所在目录 |
+| versions.yaml 的样本文件指纹 | 9 个一致 | 11 个一致 |
+
+结论：现用的两个安装目录就是官方发行包的原样解压，没有本地修改；前端目录多一个空的安装标记。因为逐文件一致，没有再做 39 分钟的前端重建。
+
+### 11.3 两套包的差异
+
+- `llvm-mc -mattr=help`：后端列出 `xame`、`xame-gem5`、`zames`、`zmasync`，前端没有这些特性。
+- 汇编测试用的是归档汇编里的 `ame.acquire`、`msettyp`、`mls.rm`、`mss.rm`、`mmul.ew`、`madd.ew`。后端的 `llvm-mc` 对六条都给出编码；前端的 `llvm-mc` 报 `'+xame' is not a recognized feature`，六条都是 `unrecognized instruction mnemonic`。
+- `LLVMConfig.cmake` 导出的 66 个变量名称相同，只有 `LLVM_TARGETS_TO_BUILD` 和 `LLVM_AVAILABLE_LIBS`（122 个对 132 个，后端多 10 个 AMDGPU/NVPTX 库）不同。152 个同名工具里只有 9 个逐字节相同。其余差异见 [LLVM-TOOLCHAINS.md](LLVM-TOOLCHAINS.md) 第 3 节。
+
+### 11.4 最小 CMake 与编译链接测试
+
+| 测试（环境里清掉 `LLVM_DIR`、`MLIR_DIR`、`CMAKE_PREFIX_PATH`、`LD_LIBRARY_PATH` 等，只给 `CMAKE_PREFIX_PATH`） | 前端包的新解压目录 | 后端包的新解压目录 |
+|---|---|---|
+| `find_package(LLVM)`、`find_package(MLIR)` | 通过，`LLVM_DIR`、`MLIR_DIR` 都在该目录下 | 同 |
+| 编译并静态链接一个最小 MLIR C++ 程序（与 TileLang 相同的 7 个 MLIR 组件，`-fno-rtti -fno-exceptions`） | 通过，5 秒 | 通过，4 秒 |
+| 运行 | 打印 MLIR 模块和 `MLIR_MINIMAL_OK` | 输出相同 |
+| 动态依赖 | 只有 libstdc++、libm、libgcc_s、libc | 同 |
+
+RISC-V 一侧用后端包和 guest 链接器：`clang --target=riscv64-unknown-linux-gnu -march=rv64gc -mabi=lp64d` 编译一个 C 函数；`llvm-mc -mattr=+m,+a,+f,+d,+c,+xame,+xame-gem5` 汇编含上面六条 Ztt 指令的 `_start`；`ld.lld`（LLD 21.0.0）以 `-m elf64lriscv -static -e _start --no-relax` 链接成 ELF64 RISC-V `EXEC`；后端包的 `llvm-objdump -d --mattr=+xame,+xame-gem5` 反汇编出这六条指令。对照：前端的 `llvm-mc` 对同一文件报 6 个错误；v0.1.11 包里的 LLD 24.0.0 也能链接，但得到的 ELF 与 LLD 21 的不同（SHA-256 前缀 `7dd0dc87…` 对 `e83d79b6…`）。没有运行任何 ELF。
+
+TileLang 的 CMake 配置：`build.py frontend --configure-only`，`AME_FRONTEND_LLVM` 指向新解压的官方目录，源码是 TL-003（`07397f10…`，tree `edb23546…`，依赖是第 3 节同样的目录副本），环境是清空的。CMake 日志报告 `Using LLVM/MLIR toolchain for riscv:` 就是该目录；`CMakeCache.txt` 的 `LLVM_DIR`、`MLIR_DIR`、`TILELANG_RISCV_LLVM_ROOT` 都在它下面，`TILELANG_RISCV_MLIR_MODE=ON`。配置用时 1 秒，没有编译；配置前后源码树没有变化。
+
+### 11.5 各编译阶段实际使用的工具链
+
+取自第 3–5 节的运行日志、`reproduction.json`、`environment.json` 和 `frontend-deps.txt`，没有重新编译。
+
+| 阶段 | 记录里实际使用的 | 来自 |
+|---|---|---|
+| TileLang 构建 | 651 个目标文件里只有 `src/target/codegen_riscv.cc.o` 包含前端 LLVM 的头文件（262 处）；没有任何目标文件依赖后端 LLVM 的安装 | `AME_FRONTEND_LLVM` |
+| 导出（`export_tilelang.py`） | Python 进程加载本次构建的 `libtilelang.so`、`libtvm.so` 和 Cython 运行库，没有加载任何 LLVM、MLIR 或 Buddy 的动态库 | `AME_PYTHON`、`AME_FRONTEND_BUILD` |
+| `buddy-opt`（4 次）、`buddy-translate`、`buddy-llc`（2 次） | `.ame-work/buddy-{old,fp}/prefix/bin/` | 登记的 Buddy 前缀，构建时链接的是 v0.1.11 的库 |
+| 驱动的 `clang`、`llvm-mc`（2 次） | `toolchain/llvm-0.1.11/bin/` | `AME_ZTT_LLVM` |
+| `llvm-objdump` | 同上 | `AME_ZTT_LLVM` |
+| `ld.lld` | `AME_gem5/toolchain/install/bin/ld.lld`（LLD 21.0.0，SHA-256 与归档相同） | `AME_LD_LLD` |
+
+`compile.py` 给导出子进程设置的 `TILELANG_RISCV_LLVM_ROOT` 是后端工具根，供 TileLang 自己查找外部工具；它与构建时传给 CMake 的前端包不是同一个值。
+
+### 11.6 guest 链接器
+
+- 本机 `toolchain/AME_llvm/` 里的 `ame_toolchain.sha256` 和两个分片，`git hash-object` 的结果与公开仓库 `22c930a6…` 的树相同（`c6e296aa…`、`b9c2c8d7…`、`cff2123c…`）；`sha256sum -c` 三项通过。
+- 合并后的 `ame_toolchain.tar.gz` 是 116,680,812 字节，SHA-256 `b789a3ad…9882`，与校验和文件相同。它不在 Git 树里，是安装脚本拼接出来的。
+- 包内的 `bin/ld.lld`（116,536,952 字节）与现用 `ld.lld` 的 SHA-256 相同（`1defc068…be16`），版本是 LLD 21.0.0；安装目录的 `.ame_toolchain_mode` 为 `packaged`。
+- 它的 LLVM 源码提交没有确定：预编译包不含源码，`clang --version` 只报 `21.0.0git`。AME_llvm 的另一个分支 `ztt-v0.6`（`21f8826a…`，2026-12-10）发布的是针对上游 LLVM `b010a18d…` 的 3 个补丁，时间晚于预编译包；AME_gem5 的 `build_toolchain.sh --src` 与该分支的目录结构也不一致。源码重建没有验证。
+
+### 11.7 环境检查脚本
+
+`scripts/check_toolchains.py` 在下面几种环境里的结果：
+
+| 场景 | 结果 |
+|---|---|
+| 归档所用的三个工具链，环境干净 | PASS 6、INFO 1、WARN 0、FAIL 0，退出码 0 |
+| 新解压的两个官方目录加同一个链接器 | 同上 |
+| `AME_FRONTEND_LLVM` 指向后端 LLVM | FAIL（`bin/llvm-config` 指纹不同），退出码 1 |
+| `AME_ZTT_LLVM` 指向前端 LLVM | FAIL，退出码 1 |
+| `AME_LD_LLD` 用 v0.1.11 包里的 LLD 24 | WARN，默认退出码 0，`--strict` 时退出码 1 |
+| `PATH`、`LLVM_DIR`、`MLIR_DIR`、`CMAKE_PREFIX_PATH`、`LD_LIBRARY_PATH`、`PYTHONPATH`、`TILELANG_RISCV_LLVM_ROOT`、`CC` 等变量里混入工具链 | WARN 11，默认退出码 0，`--strict` 时退出码 1 |
+| 三个变量都不设 | FAIL 2、WARN 1，退出码 1 |
+
+### 11.8 没有验证的内容
+
+- 从源码重建两个 LLVM 包或 LLD。`toolchains.lock.json` 里的构建参数是发布仓库 `scripts/release.sh` 的记录，不是本地重建的结果。
+- 全新机器上从零取得全部依赖、构建前端和两版 Buddy、编译两个算子的完整流程。本轮的下载、解压、配置和最小测试都在原机器上完成。
+- 用新解压的官方前端目录重新构建前端（39 分钟）：因为它与现用安装逐文件相同而省略。
+- [LLVM-TOOLCHAINS.md](LLVM-TOOLCHAINS.md) 第 4 节取得 LLD 的克隆命令：本轮用的是本机已有、经校验的安装。
+- Buddy 的源码构建路径；任何 ELF 的运行和 gem5 仿真。

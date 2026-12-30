@@ -1,4 +1,4 @@
-"""发布副本的路径、版本和只读工具检查。不会自动下载依赖。"""
+"""发布副本的路径、版本和只读工具检查。不会自动下载依赖（取得工具链用 fetch_llvm.py）。"""
 from __future__ import annotations
 
 import hashlib
@@ -122,6 +122,39 @@ def link_tool(allow_different=False):
     if digest != lock["sha256"] and not allow_different:
         raise ValueError("链接器与归档 LLD 21.0.0 不同。只做静态编译可不链接；尝试其他链接器需显式 --allow-different-linker，结果不可与归档直接比性能。")
     return path, digest
+
+
+def lock_problems():
+    """toolchains.lock.json（工具链的取得方式）与 versions.yaml（归档的身份）共有的字段必须一致。
+
+    返回不一致的说明；空列表表示一致。按需读取锁定文件，锁定文件有问题时不影响其他脚本。
+    """
+    lock = json.loads((INTEGRATION / "toolchains.lock.json").read_text(encoding="utf-8"))
+    problems = []
+
+    def same(title, left, right):
+        if left != right:
+            problems.append(f"{title}：toolchains.lock.json 是 {left!r}，versions.yaml 是 {right!r}")
+
+    for role in ("frontend_mlir", "buddy_ztt"):
+        entry, identity = lock["roles"][role], VERSIONS["llvm"][role]
+        for key in ("env", "version"):
+            same(f"{role}.{key}", entry[key], identity[key])
+        same(f"{role}.asset.url", entry["asset"]["url"], identity["release_asset_url"])
+        same(f"{role}.asset.size", entry["asset"]["size"], identity["release_asset_size"])
+        same(f"{role}.asset.sha256", entry["asset"]["sha256"], identity["release_asset_sha256"])
+        same(f"{role}.official.llvm_commit", entry["official"]["llvm_commit"], identity["source_commit"])
+    for backend in ("old", "fp"):
+        for key in ("commit", "llvm_gitlink"):
+            same(f"buddy.{backend}.{key}", lock["buddy"][backend][key], VERSIONS["buddy"][backend][key])
+    linker, identity = lock["roles"]["guest_linker"], VERSIONS["llvm"]["guest_linker"]
+    for key in ("env", "version", "sha256"):
+        same(f"guest_linker.{key}", linker[key], identity[key])
+    same("guest_linker.toolchain_commit", linker["official"]["toolchain_commit"], identity["related_toolchain_gitlink"])
+    same("guest_linker.toolchain_repo", linker["official"]["toolchain_repo"], identity["related_source_url"])
+    same("guest_linker.archive_sha256", linker["official"]["prebuilt_archive"]["sha256"], identity["release_archive_sha256"])
+    same("guest_linker.simulator_commit", linker["official"]["commit"], VERSIONS["gem5_archive_only"]["base_commit"])
+    return problems
 
 
 def frontend_python():
