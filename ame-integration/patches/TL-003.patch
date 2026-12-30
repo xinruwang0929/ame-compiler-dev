@@ -1,0 +1,3335 @@
+From 07397f10d96685fac3f2f7b1ae95e8472b155ce1 Mon Sep 17 00:00:00 2001
+From: xinruwang0929 <269392951+xinruwang0929@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:57:07 +0800
+Subject: [PATCH] [TL-003] Recognize shared memory accesses and fold repeated
+ thread partitions
+
+Thread launches with more than one thread are lowered to a serial
+scf.for over the thread index, so a kernel body that does not depend
+on the thread index runs once per thread. Two gaps kept the RISC-V
+target from removing that repetition, and from ordering shared memory
+correctly.
+
+Shared memory accesses (ISSUE-TL-08): CollectSharedBufferStores only
+looked at BufferStore, so a T.copy / T.fill / T.reduce that writes
+shared memory was not seen as a write, and StmtReadsAnySharedBuffer
+counted the destination region of a tile op as a read. A unified
+buffer access visitor now classifies reads and writes by storage
+identity (same data, match_buffer views): copy and async_copy read the
+source and write the destination, fill writes, reduce reads the input
+and writes the output (or reads and writes it when clear is false),
+and so on. When the two arms of an if / else are split into phases,
+the phases are aligned by the shared memory dependencies between the
+arms, so a consumer arm is not scheduled before the producer arm has
+written.
+
+Thread partition folding (ISSUE-TL-07): a branch whose condition only
+compares the thread index with constants splits [0, T) into
+intervals. When the branch bodies and the common statements do not
+use the thread index, no thread-private storage is involved, and for
+every interval the statement sequence is proven to be equivalent
+under repetition (ReplayEquivalenceAnalyzer), each interval is emitted
+once with the thread variable bound to the interval's lower bound.
+Any condition that fails keeps the serial thread loop.
+
+The equivalence proof walks the statements in order and tracks two
+kinds of writes separately: the storages that may be written on some
+path, and the regions that are definitely written on every path. A
+read passes when its location is definitely written earlier in the
+pass, or when the statements never write that storage. A definite
+write is recorded for unconditional whole-region writes (tile ops,
+single elements), for stores and blocks whose predicate is proven
+always true, at branch joins for the writes present in both arms, and
+at loop exits only when the iterations provably tile a contiguous
+region: exactly one dimension depends on the loop variable, the index
+is c * v + r with a constant extent not smaller than |c|, and the
+index arithmetic neither wraps nor passes through a value-changing
+cast (ValueRange). Whatever cannot be proven keeps the thread loop.
+
+Tests: codegen_ops gains test_thread_partition_ops.py (47 cases):
+producer / consumer ordering through shared memory, the partitions
+that fold, the partitions that must keep the thread loop (thread
+dependent bodies, thread-private storage, synchronization, atomics,
+partial or predicated writes, loop writes that are not contiguous,
+indices that go through a wrapping or sign-changing cast), and the
+writes that may still be carried past a loop.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/target/codegen_riscv.cc                   | 2374 ++++++++++++++++-
+ .../codegen_ops/test_thread_partition_ops.py  |  777 ++++++
+ 2 files changed, 3047 insertions(+), 104 deletions(-)
+ create mode 100644 testing/python/riscv/codegen_ops/test_thread_partition_ops.py
+
+diff --git a/src/target/codegen_riscv.cc b/src/target/codegen_riscv.cc
+index 43c3aed2..8474ceb9 100644
+--- a/src/target/codegen_riscv.cc
++++ b/src/target/codegen_riscv.cc
+@@ -2,7 +2,9 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <cstdlib>
+ #include <functional>
++#include <iostream>
+ #include <optional>
+ #include <sstream>
+ #include <string>
+@@ -2796,46 +2798,367 @@ private:
+     return found;
+   }
+ 
++  // ---------------------------------------------- 统一的 buffer 读写分析（ISSUE-TL-08）
++  //
++  // 除了普通的 load / store，tile 调用对 buffer 的读写也在这里识别。tile 调用的 buffer 参数是“描述区域的
++  // BufferLoad”或 tl.region(起始位置, 访问掩码, 各维长度)：它们本身不是读，是读还是写由调用和参数的位置决定。
++  //   tl.tileop.copy / async_copy(src, dst)               读 src，写 dst
++  //   tl.tileop.fill(dst, value)                          写 dst（value 里的读取照常算）
++  //   tl.tileop.reduce(input, output, kind, dim, clear)   读 input，写 output；
++  //                                                    clear=false 时还读旧的 output
++  //   tl.tileop.cumsum(input, output, dim, reverse)       读 input，写 output
++  //   tl.tileop.atomicadd(src, dst)                       读 src，读写 dst
++  // 其余 tl.tileop.* 的语义不在这里逐个辨认：它们的 buffer 参数一律按“读写”处理，不漏掉可能的依赖。
++  enum class BufferAccessKind : int { kRead = 1, kWrite = 2, kReadWrite = 3 };
++
++  struct BufferAccess {
++    tir::Buffer buffer;
++    BufferAccessKind kind;
++    // 来自 tile 调用时指向那个调用；普通的 load / store 是 nullptr
++    const tir::CallNode *tile_op;
++  };
++
++  static bool AccessReads(BufferAccessKind kind) {
++    return (static_cast<int>(kind) &
++            static_cast<int>(BufferAccessKind::kRead)) != 0;
++  }
++
++  static bool AccessWrites(BufferAccessKind kind) {
++    return (static_cast<int>(kind) &
++            static_cast<int>(BufferAccessKind::kWrite)) != 0;
++  }
++
++  // 一段语句涉及的全部 buffer 的存储关系：同一个 data 的 buffer、match_buffer 的“视图 -> 源”并成一个等价类。
++  // 等价类里有 shared 作用域的 buffer，类里的每个 buffer 访问的都是共享存储。
++  class BufferStorageMap {
++   public:
++    BufferStorageMap(const TIRToMLIRLowerer &outer, const tir::Stmt &root) {
++      // 发射时已经见过的 match_buffer 关系（外层块里的视图）
++      for (const auto &entry : outer.match_buffer_source_) {
++        // 键是视图的节点（只并入等价类），值是它 view 的源 buffer
++        Add(entry.second);
++        Union(entry.first, entry.second.get());
++      }
++      // 这段语句自己的 buffer：访问的 buffer、tile 调用的区域、块的分配和 match_buffer
++      tir::PostOrderVisit(root, [&](const ObjectRef &node) {
++        if (const auto *load = node.as<tir::BufferLoadNode>()) {
++          Add(load->buffer);
++        } else if (const auto *store = node.as<tir::BufferStoreNode>()) {
++          Add(store->buffer);
++        } else if (const auto *call = node.as<tir::CallNode>()) {
++          if (call->op.same_as(tl::RegionOp::Get())) {
++            Add(tl::RegionOp(call->args)->GetBuffer());
++          }
++        } else if (const auto *realize = node.as<tir::BlockRealizeNode>()) {
++          if (const auto *block = realize->block.as<tir::BlockNode>()) {
++            CollectBlock(*block);
++          }
++        } else if (const auto *block = node.as<tir::BlockNode>()) {
++          CollectBlock(*block);
++        }
++      });
++    }
++
++    // 两个 buffer 是否在同一个等价类里（同一个对象、同一个 data，或者经 match_buffer 相连）
++    bool SameStorage(const tir::Buffer &left, const tir::Buffer &right) const {
++      const Object *a = Find(left.get());
++      const Object *b = Find(right.get());
++      return a != nullptr && a == b;
++    }
++
++    // buffer 所在存储等价类的代表（按存储而不是按 buffer 对象来记账时用）
++    const Object *StorageRoot(const tir::Buffer &buffer) const {
++      return buffer.defined() ? Find(buffer.get()) : nullptr;
++    }
++
++    bool IsShared(const tir::Buffer &buffer) const {
++      const Object *root = Find(buffer.get());
++      for (const tir::Buffer &member : members_) {
++        if (Find(member.get()) == root && tl::IsSharedBuffer(member)) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++   private:
++    void Add(const tir::Buffer &buffer) {
++      if (!buffer.defined()) {
++        return;
++      }
++      if (std::find_if(members_.begin(), members_.end(),
++                       [&](const tir::Buffer &member) {
++                         return member.get() == buffer.get();
++                       }) == members_.end()) {
++        members_.push_back(buffer);
++      }
++      Union(buffer.get(), buffer->data.get());
++    }
++
++    void CollectBlock(const tir::BlockNode &block) {
++      for (const tir::Buffer &buffer : block.alloc_buffers) {
++        Add(buffer);
++      }
++      for (const tir::MatchBufferRegion &match_buffer : block.match_buffers) {
++        Add(match_buffer->buffer);
++        Add(match_buffer->source->buffer);
++        Union(match_buffer->buffer.get(), match_buffer->source->buffer.get());
++      }
++    }
++
++    const Object *Find(const Object *node) const {
++      while (true) {
++        auto it = parent_.find(node);
++        if (it == parent_.end()) {
++          return node;
++        }
++        node = it->second;
++      }
++    }
++
++    void Union(const Object *left, const Object *right) {
++      const Object *a = Find(left);
++      const Object *b = Find(right);
++      if (a != b) {
++        parent_[a] = b;
++      }
++    }
++
++    std::unordered_map<const Object *, const Object *> parent_;
++    std::vector<tir::Buffer> members_;
++  };
++
++  class BufferAccessVisitor final : public tir::StmtExprVisitor {
++   public:
++    using Callback = std::function<void(const BufferAccess &)>;
++
++    BufferAccessVisitor(const TIRToMLIRLowerer *outer, Callback on_access)
++        : outer_(outer), on_access_(std::move(on_access)) {}
++
++    // StmtExprVisitor 的 VisitStmt 是受保护的，这里给出入口
++    void Run(const tir::Stmt &stmt) { this->VisitStmt(stmt); }
++
++   protected:
++    void VisitStmt_(const tir::BufferStoreNode *op) final {
++      Report(op->buffer, BufferAccessKind::kWrite, nullptr);
++      tir::StmtVisitor::VisitStmt_(op);   // value、下标、谓词里的读取
++    }
++
++    void VisitExpr_(const tir::BufferLoadNode *op) final {
++      Report(op->buffer, BufferAccessKind::kRead, nullptr);
++      tir::ExprVisitor::VisitExpr_(op);
++      if (op->predicate.defined()) {
++        this->VisitExpr(op->predicate.value());
++      }
++    }
++
++    void VisitExpr_(const tir::VarNode *op) final {
++      // 用 let 绑定的名字藏起来的读取：换成绑定的表达式再看
++      PrimExpr original = tvm::ffi::GetRef<tir::Var>(op);
++      if (!resolving_.insert(op).second) {
++        return;
++      }
++      PrimExpr resolved = outer_->ResolveBoundPrimExpr(original);
++      if (!resolved.same_as(original)) {
++        this->VisitExpr(resolved);
++      }
++      resolving_.erase(op);
++    }
++
++    void VisitExpr_(const tir::CallNode *op) final {
++      const auto *op_node = op->op.as<OpNode>();
++      llvm::StringRef name = op_node != nullptr ? op_node->name.c_str() : "";
++      if (name == "tl.tileop.copy" || name == "tl.tileop.async_copy") {
++        if (op->args.size() != 2) {
++          VisitOpaqueCall(op);
++          return;
++        }
++        VisitBufferOperand(op->args[0], BufferAccessKind::kRead, op);
++        VisitBufferOperand(op->args[1], BufferAccessKind::kWrite, op);
++        return;
++      }
++      if (name == "tl.tileop.fill") {
++        if (op->args.size() < 2) {
++          VisitOpaqueCall(op);
++          return;
++        }
++        VisitBufferOperand(op->args[0], BufferAccessKind::kWrite, op);
++        for (size_t i = 1; i < op->args.size(); ++i) {
++          this->VisitExpr(op->args[i]);
++        }
++        return;
++      }
++      if (name == "tl.tileop.reduce") {
++        std::optional<bool> clear =
++            op->args.size() == 5 ? StaticBool(op->args[4]) : std::nullopt;
++        if (!clear.has_value()) {
++          VisitOpaqueCall(op);
++          return;
++        }
++        VisitBufferOperand(op->args[0], BufferAccessKind::kRead, op);
++        VisitBufferOperand(op->args[1],
++                          clear.value() ? BufferAccessKind::kWrite
++                                        : BufferAccessKind::kReadWrite,
++                          op);
++        return;
++      }
++      if (name == "tl.tileop.cumsum") {
++        if (op->args.size() != 4) {
++          VisitOpaqueCall(op);
++          return;
++        }
++        VisitBufferOperand(op->args[0], BufferAccessKind::kRead, op);
++        VisitBufferOperand(op->args[1], BufferAccessKind::kWrite, op);
++        return;
++      }
++      if (name == "tl.tileop.atomicadd") {
++        if (op->args.size() < 2) {
++          VisitOpaqueCall(op);
++          return;
++        }
++        VisitBufferOperand(op->args[0], BufferAccessKind::kRead, op);
++        VisitBufferOperand(op->args[1], BufferAccessKind::kReadWrite, op);
++        for (size_t i = 2; i < op->args.size(); ++i) {
++          this->VisitExpr(op->args[i]);
++        }
++        return;
++      }
++      if (name.starts_with("tl.tileop.") ||
++          op->op.same_as(tl::RegionOp::Get())) {
++        VisitOpaqueCall(op);   // 语义不认识的 tile 调用，或单独出现的区域描述
++        return;
++      }
++      tir::ExprVisitor::VisitExpr_(op);   // 其它 intrinsic：参数就是普通的表达式
++    }
++
++   private:
++    static std::optional<bool> StaticBool(const PrimExpr &expr) {
++      if (tir::is_zero(expr)) {
++        return false;
++      }
++      if (tir::is_one(expr)) {
++        return true;
++      }
++      return std::nullopt;
++    }
++
++    void Report(const tir::Buffer &buffer, BufferAccessKind kind,
++                const tir::CallNode *tile_op) {
++      BufferAccess access{buffer, kind, tile_op};
++      on_access_(access);
++    }
++
++    void VisitIndices(const tir::BufferLoadNode *load) {
++      for (const PrimExpr &index : load->indices) {
++        this->VisitExpr(index);
++      }
++      if (load->predicate.defined()) {
++        this->VisitExpr(load->predicate.value());
++      }
++    }
++
++    // tile 调用的一个 buffer 参数：按它的实际区域报告访问；它的下标、长度表达式里的读取是真正的读
++    void VisitBufferOperand(const PrimExpr &operand, BufferAccessKind kind,
++                           const tir::CallNode *tile_op) {
++      if (const auto *load = operand.as<tir::BufferLoadNode>()) {
++        Report(load->buffer, kind, tile_op);
++        VisitIndices(load);
++        return;
++      }
++      if (const auto *call = operand.as<tir::CallNode>()) {
++        if (call->op.same_as(tl::RegionOp::Get()) && !call->args.empty()) {
++          Report(tl::RegionOp(call->args)->GetBuffer(), kind, tile_op);
++          if (const auto *base = call->args[0].as<tir::BufferLoadNode>()) {
++            VisitIndices(base);
++          }
++          for (size_t i = 2; i < call->args.size(); ++i) {
++            this->VisitExpr(call->args[i]);
++          }
++          return;
++        }
++      }
++      VisitOpaqueOperand(operand);   // 其它形式：作用不明
++    }
++
++    // 语义不明的调用：参数里引用到的 buffer 一律按“读写”处理，不漏掉可能的依赖
++    void VisitOpaqueCall(const tir::CallNode *op) {
++      for (const PrimExpr &arg : op->args) {
++        VisitOpaqueOperand(arg);
++      }
++    }
++
++    void VisitOpaqueOperand(const PrimExpr &operand) {
++      if (const auto *load = operand.as<tir::BufferLoadNode>()) {
++        Report(load->buffer, BufferAccessKind::kReadWrite, nullptr);
++        VisitIndices(load);
++        return;
++      }
++      if (const auto *call = operand.as<tir::CallNode>()) {
++        if (call->op.same_as(tl::RegionOp::Get()) && !call->args.empty()) {
++          Report(tl::RegionOp(call->args)->GetBuffer(),
++                 BufferAccessKind::kReadWrite, nullptr);
++          if (const auto *base = call->args[0].as<tir::BufferLoadNode>()) {
++            VisitIndices(base);
++          }
++          for (size_t i = 2; i < call->args.size(); ++i) {
++            this->VisitExpr(call->args[i]);
++          }
++          return;
++        }
++        VisitOpaqueCall(call);
++        return;
++      }
++      if (operand.dtype().is_handle()) {
++        // 作为指针传入的 buffer：按 data 变量找到它的 owner
++        auto it = outer_->buffer_owner_.find(operand.get());
++        if (it != outer_->buffer_owner_.end()) {
++          Report(it->second, BufferAccessKind::kReadWrite, nullptr);
++        }
++      }
++    }
++
++    const TIRToMLIRLowerer *outer_;
++    Callback on_access_;
++    std::unordered_set<const Object *> resolving_;
++  };
++
++  // 一段语句里的全部 buffer 访问（按语句顺序，包括循环体、分支和 tile 调用的参数）
++  void CollectBufferAccesses(
++      const tir::Stmt &stmt,
++      const std::function<void(const BufferAccess &)> &on_access) const {
++    BufferAccessVisitor(this, on_access).Run(stmt);
++  }
++
++  // 写共享存储（shared 作用域，或者是共享 buffer 的视图）的 buffer
+   void CollectSharedBufferStores(const tir::Stmt &stmt,
+                                  std::vector<tir::Buffer> *buffers) const {
+     ICHECK(buffers != nullptr);
+-    tir::PostOrderVisit(stmt, [&](const ObjectRef &node) {
+-      const auto *store = node.as<tir::BufferStoreNode>();
+-      if (store == nullptr || !tl::IsSharedBuffer(store->buffer)) {
+-        return;
++    BufferStorageMap storage(*this, stmt);
++    CollectBufferAccesses(stmt, [&](const BufferAccess &access) {
++      if (AccessWrites(access.kind) && storage.IsShared(access.buffer)) {
++        AppendUniqueBuffer(access.buffer, buffers);
+       }
+-      AppendUniqueBuffer(store->buffer, buffers);
+     });
+   }
+ 
++  // 是否读了这些 buffer 里的任何一个（按存储判断，包括 tile 调用读的区域参数）
+   bool StmtReadsAnySharedBuffer(const tir::Stmt &stmt,
+                                 llvm::ArrayRef<tir::Buffer> buffers) const {
+     if (buffers.empty()) {
+       return false;
+     }
++    BufferStorageMap storage(*this, stmt);
+     bool found = false;
+-    std::function<void(const ObjectRef &)> visit = [&](const ObjectRef &node) {
+-      if (found) {
+-        return;
+-      }
+-      if (const auto *var = node.as<tir::VarNode>()) {
+-        PrimExpr original = tvm::ffi::GetRef<tir::Var>(var);
+-        PrimExpr resolved = ResolveBoundPrimExpr(original);
+-        if (!resolved.same_as(original)) {
+-          tir::PostOrderVisit(resolved, visit);
+-        }
+-        return;
+-      }
+-      const auto *load = node.as<tir::BufferLoadNode>();
+-      if (load == nullptr || !tl::IsSharedBuffer(load->buffer)) {
++    CollectBufferAccesses(stmt, [&](const BufferAccess &access) {
++      if (found || !AccessReads(access.kind) ||
++          !storage.IsShared(access.buffer)) {
+         return;
+       }
+       found = std::any_of(buffers.begin(), buffers.end(),
+-                          [&](const tir::Buffer &buffer) {
+-                            return SameBuffer(load->buffer, buffer);
+-                          });
+-    };
+-    tir::PostOrderVisit(stmt, visit);
++                         [&](const tir::Buffer &buffer) {
++                           return storage.SameStorage(access.buffer, buffer);
++                         });
++    });
+     return found;
+   }
+ 
+@@ -5026,6 +5349,86 @@ private:
+     }
+   }
+ 
++  // if/else 的两臂各自切成阶段之后的对齐位置（TL-003，ISSUE-TL-08）。
++  //
++  // 两臂是分别切的，切出来的阶段数可能不同。原来按序号一一对应，短的那一臂从第一个阶段开始配对。生产者一臂自己
++  // 因为共享内存的先写后读被切成几个阶段、消费者在另一臂时，消费者会被配到第一个阶段，排在生产者写完之前：
++  //   if tx >= 32: { 写 sh_tmp；fill(sh_sum, 0)；sh_tmp -> frag；
++  //                  reduce -> frag_sum；frag_sum -> sh_sum }
++  //   else:        { y = sh_sum[0] + j }
++  // 这里按两臂之间的共享内存依赖决定对齐：
++  //   一臂一个阶段、另一臂多个阶段：读的一臂排在写它所读数据的那一臂之后的阶段（同一个阶段里两臂的先后由线程号
++  //     决定，所以要求严格靠后）。逐个位置试，取第一个满足的。
++  //   两臂都是多个阶段：只要存在跨臂的共享依赖就不切。
++  //   其余情况（没有跨臂依赖）与原来一样：都从第一个阶段开始。
++  // 返回 false 表示排不出满足依赖的顺序，调用方不切这个 if/else。
++  bool AlignIfElsePhaseOffsets(const std::vector<tir::Stmt> &then_phases,
++                               const std::vector<tir::Stmt> &else_phases,
++                               size_t *then_offset, size_t *else_offset) const {
++    const size_t then_count = then_phases.size();
++    const size_t else_count = else_phases.size();
++    std::vector<std::vector<tir::Buffer>> then_writes(then_count);
++    std::vector<std::vector<tir::Buffer>> else_writes(else_count);
++    for (size_t i = 0; i < then_count; ++i) {
++      CollectSharedBufferStores(then_phases[i], &then_writes[i]);
++    }
++    for (size_t j = 0; j < else_count; ++j) {
++      CollectSharedBufferStores(else_phases[j], &else_writes[j]);
++    }
++    // single 那一臂只有一个阶段，multi 那一臂有多个阶段：single 的阶段放在全局第 offset 个阶段的位置上，
++    // 它必须排在“它读其写入”的每一个 multi 阶段之后，也必须排在“读它的写入”的每一个 multi 阶段之前
++    auto aligned = [&](const std::vector<tir::Stmt> &single,
++                       const std::vector<std::vector<tir::Buffer>>
++                           &single_writes,
++                       const std::vector<tir::Stmt> &multi,
++                       const std::vector<std::vector<tir::Buffer>>
++                           &multi_writes,
++                       size_t offset) {
++      for (size_t i = 0; i < multi.size(); ++i) {
++        if (StmtReadsAnySharedBuffer(single[0], multi_writes[i]) &&
++            offset <= i) {
++          return false;       // single 读 multi[i] 写的：single 要更靠后
++        }
++        if (StmtReadsAnySharedBuffer(multi[i], single_writes[0]) &&
++            i <= offset) {
++          return false;       // multi[i] 读 single 写的：multi[i] 要更靠后
++        }
++      }
++      return true;
++    };
++    if (then_count > 1 && else_count == 1) {
++      for (size_t offset = 0; offset <= then_count; ++offset) {
++        if (aligned(else_phases, else_writes, then_phases, then_writes,
++                    offset)) {
++          *else_offset = offset;
++          return true;
++        }
++      }
++      return false;
++    }
++    if (else_count > 1 && then_count == 1) {
++      for (size_t offset = 0; offset <= else_count; ++offset) {
++        if (aligned(then_phases, then_writes, else_phases, else_writes,
++                    offset)) {
++          *then_offset = offset;
++          return true;
++        }
++      }
++      return false;
++    }
++    if (then_count > 1 && else_count > 1) {
++      for (size_t i = 0; i < then_count; ++i) {
++        for (size_t j = 0; j < else_count; ++j) {
++          if (StmtReadsAnySharedBuffer(then_phases[i], else_writes[j]) ||
++              StmtReadsAnySharedBuffer(else_phases[j], then_writes[i])) {
++            return false;
++          }
++        }
++      }
++    }
++    return true;
++  }
++
+   bool SplitAtSharedStorageSync(
+       const tir::Stmt &stmt, std::vector<tir::Stmt> *phases,
+       std::string *unsupported_reason = nullptr,
+@@ -5307,16 +5710,31 @@ private:
+                                           thread_var_for_phase_global));
+       }
+ 
+-      size_t phase_count = std::max(then_phases.size(), else_phases.size());
++      // 两臂各自切成阶段之后怎么对齐，见 AlignIfElsePhaseOffsets。排不出满足共享内存依赖的顺序时，
++      // 整个 if/else 不切，按线程顺序逐个执行（和切分之前一样）。
++      size_t then_offset = 0;
++      size_t else_offset = 0;
++      if ((then_phases.size() > 1 || else_phases.size() > 1) &&
++          !AlignIfElsePhaseOffsets(then_phases, else_phases, &then_offset,
++                                   &else_offset)) {
++        phases->push_back(stmt);
++        return true;
++      }
++      const size_t phase_count = std::max(then_phases.size() + then_offset,
++                                          else_phases.size() + else_offset);
+       if (phase_count > 1) {
+         phases->reserve(phase_count);
+         for (size_t i = 0; i < phase_count; ++i) {
+           tir::Stmt then_phase =
+-              i < then_phases.size() ? then_phases[i] : tir::Evaluate(0);
++              i >= then_offset && i - then_offset < then_phases.size()
++                  ? then_phases[i - then_offset]
++                  : tir::Evaluate(0);
+           std::optional<tir::Stmt> else_phase;
+           if (if_node->else_case.defined()) {
+             else_phase =
+-                i < else_phases.size() ? else_phases[i] : tir::Evaluate(0);
++                i >= else_offset && i - else_offset < else_phases.size()
++                    ? else_phases[i - else_offset]
++                    : tir::Evaluate(0);
+           }
+           phases->push_back(tir::IfThenElse(if_node->condition, then_phase,
+                                             else_phase, if_node->span));
+@@ -9986,14 +10404,14 @@ private:
+       if (it == match_buffer_source_.end()) {
+         break;
+       }
+-      current = it->second;
++      current = it->second.get();
+     }
+     return current;
+   }
+ 
+   void RememberMatchBufferSource(const tir::MatchBufferRegion &match_buffer) {
+     match_buffer_source_[match_buffer->buffer.get()] =
+-        match_buffer->source->buffer.get();
++        match_buffer->source->buffer;
+   }
+ 
+   // 逐元素循环嵌套的输出和输入检查，两条匹配路径共用（带 BlockRealize 的原有路径，和下面没有 BlockRealize 的
+@@ -11284,88 +11702,1815 @@ private:
+         body_uses_iter_var, body_for_break);
+   }
+ 
+-  template <typename PhaseEmitter>
+-  void EmitPerThreadLaunchPhase(
+-      const tir::Stmt &phase, const tir::IterVarNode *iter_var,
+-      const PrimExpr &extent,
+-      llvm::ArrayRef<ThreadLocalBlockAllocBinding> thread_local_bindings,
+-      PhaseEmitter &&phase_emitter) {
+-    // A barrier can split a thread-invariant CTA body into multiple phases.
+-    // Replaying each such phase once per logical thread duplicates any
+-    // T.Parallel work that already covers the complete phase (for example the
+-    // shared-memory FFT butterfly stages). Keep the CTA-scoped shared bindings
+-    // alive, bind thread-private storage to lane zero, and emit the phase once.
+-    // A phase that initializes or consumes storage carried into another phase
+-    // must run for every lane, even if its expressions omit threadIdx.
+-    // Otherwise only lane zero's fragment/local backing is initialized.
+-    bool uses_cross_phase_local =
+-        std::any_of(thread_local_bindings.begin(), thread_local_bindings.end(),
+-                    [&](const ThreadLocalBlockAllocBinding &binding) {
+-                      return StmtUsesBuffer(phase, binding.buffer);
+-                    });
+-    if (!uses_cross_phase_local &&
+-        ShouldCollapseThreadInvariantLaunchBody(phase, iter_var->var) &&
+-        StmtContainsParallelLoopDeep(phase) &&
+-        !StmtContainsLoopBreakDeep(phase)) {
+-      mlir::Value zero_thread =
+-          ConstantIntLike(0, LowerScalarType(iter_var->var.dtype()));
+-      EmitWithBoundThreadLaunchValue(
+-          iter_var, extent, zero_thread, thread_local_bindings,
+-          /*body_uses_iter_var=*/false,
+-          [&]() { phase_emitter(phase, zero_thread); });
+-      return;
++  // ------------------------------------------------------- 线程分区折叠（ISSUE-TL-07）
++  //
++  // RISC-V 上非单位的线程启动按线程逐个串行执行（scf.for 0..T）。按共享内存的依赖切成阶段之后，一个阶段里的
++  // 语句通常只有两类：
++  //   if tx < C: A else: B    同一个线程区间里的线程走同一个分支，分支体本身与 tx 无关；
++  //   与 tx 无关的公共语句     每个线程执行一遍。
++  // 逐个线程执行，等于把同一段代码在每个线程区间里重复 |区间| 遍。把线程变量绑定到区间下界、每个区间只发射一次，
++  // 得到的正是原串行执行里“每个区间只留代表线程（区间下界）那一遍”的结果。这样必须等价，所以只有同时满足下面的
++  // 条件才折叠（对应 03-tilelang-lowering.md 的 C1–C5），任何一条不满足就保留原来的线程循环：
++  //   C1 线程数是静态正数；分支条件只是 tx 与常数的比较（<、<=、>、>=），阈值把 [0, T) 切成连续的区间；
++  //   C2 分支体和公共语句都不用 tx，也没有隐式的线程语义（线程返回、协作 / 线程索引 intrinsic、非单位的线程范围、
++  //      循环 break）；包装上的 let、块的迭代变量和谓词不能把 tx 带进来；
++  //   C3 阶段不使用线程私有的存储（跨阶段保留下来的局部 buffer、local.var）；
++  //   C4 每个区间的语句序列按语句顺序证明“重复执行等价于执行一次”（ReplayEquivalenceAnalyzer）；
++  //   C5 全部区间都通过才发射；区间按 tx 从小到大各发射一次，区间里保持原来的语句顺序。
++  // 线程数不变，也不是把 tx 固定成 0：每个区间用的是它自己的下界。设置环境变量
++  // TILELANG_RISCV_THREAD_PARTITION_LOG 可以看到每个阶段折叠与否，以及没有通过的是哪条条件、哪条语句。
++
++  static bool ThreadPartitionLogEnabled() {
++    static const bool enabled =
++        std::getenv("TILELANG_RISCV_THREAD_PARTITION_LOG") != nullptr;
++    return enabled;
++  }
++
++  void LogThreadPartition(const std::string &message) const {
++    if (ThreadPartitionLogEnabled()) {
++      std::cerr << "[tilelang-riscv thread partition] " << message
++                << std::endl;
+     }
+-    // Preserve the values seen by a collective before subsequent lane stores.
+-    // Loops with collectives manage their own per-iteration values.
+-    auto saved_shuffle_snapshots =
+-        std::move(serialized_warp_shuffle_snapshots_);
+-    serialized_warp_shuffle_snapshots_.clear();
+-    auto shuffle_snapshots = CreateSerializedWarpShuffleSnapshots(
+-        phase, thread_local_bindings, /*exclude_loop_operands=*/true);
+-    ActivateSerializedWarpShuffleSnapshots(shuffle_snapshots);
+-    EmitThreadLaunchBodyWithBindings(
+-        phase, iter_var, extent, thread_local_bindings,
+-        [&](mlir::Value induction_var) { phase_emitter(phase, induction_var); },
+-        StmtUsesVar(phase, iter_var->var), &phase);
+-    serialized_warp_shuffle_snapshots_ = std::move(saved_shuffle_snapshots);
+   }
+ 
+-  bool CanSplitThreadInvariantSerialLoopAtSharedSync(
+-      const tir::ForNode *loop, const tir::IterVarNode *thread_iter_var,
+-      std::vector<tir::Stmt> *body_phases,
+-      std::vector<tir::Buffer> *cross_phase_local_buffers_out = nullptr) {
+-    ICHECK(loop != nullptr);
+-    if (!IsSupportedGeneralLoopKind(loop->kind) ||
+-        loop->kind == tir::ForKind::kParallel ||
+-        loop->kind == tir::ForKind::kVectorized) {
+-      return false;
++  static llvm::StringRef ThreadPartitionCallName(const tir::CallNode *call) {
++    const auto *op_node = call->op.as<OpNode>();
++    return op_node != nullptr ? llvm::StringRef(op_node->name.c_str())
++                              : llvm::StringRef("");
++  }
++
++  static std::string ThreadPartitionTypeName(const Object *node) {
++    std::ostringstream os;
++    os << node->GetTypeKey();
++    return os.str();
++  }
++
++  static std::optional<int64_t> ThreadPartitionStaticInt(const PrimExpr &expr) {
++    const auto *imm = expr.as<tir::IntImmNode>();
++    return imm != nullptr ? std::optional<int64_t>(imm->value)
++                          : std::nullopt;
++  }
++
++  // 发射阶段时包在外面的、对分区分析透明的包装
++  struct ThreadPartitionShellLayer {
++    enum class Kind { kSeq, kAttr, kLet, kRealize };
++    Kind kind;
++    tir::Stmt node;
++  };
++
++  // 阶段里的一条可发射语句：tx 阈值分支的一臂，或者与线程无关的公共语句
++  struct ThreadPartitionPiece {
++    tir::Stmt stmt;       // 发射用（原 TIR）
++    tir::Stmt analyzed;   // 分析用：包装上的 let、块的迭代变量都已经代入
++  };
++
++  struct ThreadPartitionRegion {
++    int64_t lower{0};
++    int64_t upper{0};
++    std::vector<size_t> pieces;   // 这个区间里的线程执行的语句，按原语句顺序
++  };
++
++  struct ThreadPartitionPlan {
++    std::vector<ThreadPartitionShellLayer> layers;
++    std::vector<ThreadPartitionPiece> pieces;
++    std::vector<ThreadPartitionRegion> regions;
++  };
++
++  // tx 与常数的比较，统一写成 “tx < cut 为真”（kBelow）或 “tx >= cut 为真”（kAbove）
++  struct ThreadThreshold {
++    enum class Sense { kBelow, kAbove };
++    Sense sense;
++    int64_t cut;
++  };
++
++  static std::optional<ThreadThreshold>
++  MatchThreadThreshold(const PrimExpr &condition,
++                       const tir::Var &thread_var) {
++    auto make = [&](const PrimExpr &variable, const PrimExpr &limit,
++                    bool below, int64_t adjust)
++        -> std::optional<ThreadThreshold> {
++      if (variable.as<tir::VarNode>() != thread_var.get()) {
++        return std::nullopt;
++      }
++      const auto *imm = limit.as<tir::IntImmNode>();
++      const int64_t limit_magnitude = int64_t{1} << 40;
++      if (imm == nullptr || !imm->dtype.is_int() || !imm->dtype.is_scalar() ||
++          imm->value < -limit_magnitude || imm->value > limit_magnitude) {
++        return std::nullopt;
++      }
++      return ThreadThreshold{below ? ThreadThreshold::Sense::kBelow
++                                   : ThreadThreshold::Sense::kAbove,
++                             imm->value + adjust};
++    };
++    // 第一种写法：lhs 是线程变量（cut 加 direct）；第二种写法：rhs 是线程变量（cut 加 reversed）
++    auto match_pair = [&](const PrimExpr &lhs, const PrimExpr &rhs,
++                          int64_t direct, int64_t reversed)
++        -> std::optional<ThreadThreshold> {
++      std::optional<ThreadThreshold> result = make(lhs, rhs, true, direct);
++      if (result.has_value()) {
++        return result;
++      }
++      return make(rhs, lhs, false, reversed);
++    };
++    if (const auto *op = condition.as<tir::LTNode>()) {
++      // tx < c；c < tx 即 tx >= c + 1
++      return match_pair(op->a, op->b, 0, 1);
+     }
+-    if (ExprUsesVar(loop->min, thread_iter_var->var) ||
+-        ExprUsesVar(loop->extent, thread_iter_var->var) ||
+-        (loop->step.defined() &&
+-         ExprUsesVar(loop->step.value(), thread_iter_var->var))) {
+-      return false;
++    if (const auto *op = condition.as<tir::LENode>()) {
++      // tx <= c 即 tx < c + 1；c <= tx 即 tx >= c
++      return match_pair(op->a, op->b, 1, 0);
+     }
+-    bool local_bound = false;
+-    auto inspect_bound = [&](const PrimExpr &expr) {
+-      tir::PostOrderVisit(
+-          ResolveBoundPrimExpr(expr), [&](const ObjectRef &node) {
+-            if (const auto *load = node.as<tir::BufferLoadNode>()) {
+-              local_bound |=
+-                  llvm::StringRef(load->buffer.scope()).starts_with("local");
+-            }
+-          });
+-    };
+-    inspect_bound(loop->min);
+-    inspect_bound(loop->extent);
+-    if (loop->step.defined()) {
+-      inspect_bound(loop->step.value());
++    if (const auto *op = condition.as<tir::GTNode>()) {
++      // tx > c 即 tx >= c + 1；c > tx 即 tx < c
++      return match_pair(op->a, op->b, 1, 0);
+     }
+-    if (local_bound) {
+-      return false;
++    if (const auto *op = condition.as<tir::GENode>()) {
++      // tx >= c；c >= tx 即 tx < c + 1
++      return match_pair(op->a, op->b, 0, 1);
+     }
++    return std::nullopt;
++  }
+ 
+-    std::vector<tir::Buffer> cross_phase_local_buffers;
++  // 区间 [lower, upper) 里的线程是否都走 then 分支。阈值都是区间的端点，所以只有“都走”和“都不走”。
++  static bool ThreadThresholdHoldsOnRegion(const ThreadThreshold &threshold,
++                                           int64_t lower, int64_t upper) {
++    return threshold.sense == ThreadThreshold::Sense::kBelow
++               ? upper <= threshold.cut
++               : lower >= threshold.cut;
++  }
++
++  // 占位的空操作：Evaluate(0)，或者全是由这样的空操作组成的序列
++  static bool IsThreadPartitionNoOp(const tir::Stmt &stmt) {
++    if (const auto *evaluate = stmt.as<tir::EvaluateNode>()) {
++      const auto *imm = evaluate->value.as<tir::IntImmNode>();
++      return imm != nullptr && imm->value == 0;
++    }
++    if (const auto *seq = stmt.as<tir::SeqStmtNode>()) {
++      for (const tir::Stmt &child : seq->seq) {
++        if (!IsThreadPartitionNoOp(child)) {
++          return false;
++        }
++      }
++      return true;
++    }
++    return false;
++  }
++
++  // tile 调用的 buffer 参数：tl.region(起始位置, 访问掩码, 各维长度) 或普通的 BufferLoad
++  static bool TileOperandBuffer(const PrimExpr &operand, tir::Buffer *buffer) {
++    const auto *call = operand.as<tir::CallNode>();
++    if (call != nullptr && call->op.same_as(tl::RegionOp::Get())) {
++      *buffer = tl::RegionOp(call->args)->GetBuffer();
++      return buffer->defined();
++    }
++    const auto *load = operand.as<tir::BufferLoadNode>();
++    if (load != nullptr) {
++      *buffer = load->buffer;
++      return true;
++    }
++    return false;
++  }
++
++  // 重复执行等价性（C4）：一段按顺序执行的语句，执行两遍是否等于执行一遍。
++  //
++  // 按语句顺序走一遍，记住“本遍里已经写过”的存储区域（已定义集合）。读一个位置时：
++  //   它在已定义集合里：读到的是本遍自己写的值，再执行一遍还是这个值；
++  //   它不在：读到的是执行之前就有的值，这就要求这段语句从不写它（否则第二遍读到的是第一遍写进去的值）。
++  // 这里区分两种“写过”：
++  //   可能写入（may_write_storages_）：这段语句在任何路径上写过的存储，按存储等价类算（同一个 data、
++  //     match_buffer 的视图都算同一块存储）。只用来判断“读到的位置是不是本遍从不写的”。
++  //   确定写入（defined_）：到这一点为止，肯定已经把区域里的每个元素都写过了。按 buffer 对象记，因为
++  //     同一存储的不同 buffer 对象（视图、别名）下标空间可能不同。只有确定写入才能当作“再执行一遍读到的
++  //     还是这个值”的依据；证明不了的就当没有，宁可少记。
++  // 确定写入的来源：无条件执行的整块写（T.copy / T.fill / clear=true 的 T.reduce / T.cumsum 的目的区域、
++  // 单个元素的存储）；循环出口处能证明各次迭代恰好铺满的连续区域（WriteAfterLoop）；分支汇合处两臂都有的
++  // 确定写入。带谓词的存储和块只在谓词恒真时才算；循环可能一次也不执行时出口状态回到入口。
++  // 证明不了的东西（未知调用、原子、协作 intrinsic、tile cumsum、不认识的语句）一律判为不等价。
++  class ReplayEquivalenceAnalyzer final : public tir::StmtExprVisitor {
++   public:
++    ReplayEquivalenceAnalyzer(const TIRToMLIRLowerer *outer,
++                              const tir::Stmt &root)
++        : outer_(outer), storage_(*outer, root) {}
++
++    bool Check(const tir::Stmt &root, std::string *reason) {
++      // 可能写入的存储：任何路径上的写都算（条件里的、循环里的、带谓词的都算上）
++      tir::PostOrderVisit(root, [&](const ObjectRef &node) {
++        const auto *store = node.as<tir::BufferStoreNode>();
++        if (store != nullptr) {
++          may_write_storages_.insert(storage_.StorageRoot(store->buffer));
++          return;
++        }
++        const auto *call = node.as<tir::CallNode>();
++        if (call == nullptr) {
++          return;
++        }
++        // tl.region 只是 tile 调用参数里的区域描述，自己的名字也以 tl.tileop. 开头，要单独排除
++        if (call->op.same_as(tl::RegionOp::Get())) {
++          return;
++        }
++        llvm::StringRef name = ThreadPartitionCallName(call);
++        if (!name.starts_with("tl.tileop.")) {
++          return;
++        }
++        tir::Buffer buffer;
++        auto note = [&](size_t index) {
++          if (index < call->args.size() &&
++              TileOperandBuffer(call->args[index], &buffer)) {
++            may_write_storages_.insert(storage_.StorageRoot(buffer));
++          }
++        };
++        // 写入的是目的参数；不认识的 tile 调用把全部 buffer 参数都算上
++        if (name == "tl.tileop.copy" || name == "tl.tileop.async_copy") {
++          note(1);
++        } else if (name == "tl.tileop.fill") {
++          note(0);
++        } else if (name == "tl.tileop.reduce") {
++          note(1);
++        } else {
++          for (size_t i = 0; i < call->args.size(); ++i) {
++            note(i);
++          }
++        }
++      });
++      this->VisitStmt(root);
++      if (failed_) {
++        *reason = reason_;
++      }
++      return !failed_;
++    }
++
++   protected:
++    // 一次访问的区域：各维 [indices[k], indices[k] + extents[k])。下标里有向量（Ramp）时范围不确切。
++    struct AccessRegion {
++      tir::Buffer buffer;
++      ffi::Array<PrimExpr> indices;
++      ffi::Array<PrimExpr> extents;
++      bool exact{true};
++      uint64_t serial{0};   // 已定义集合里用来认出同一条定义的编号
++    };
++
++    // 一个 buffer 对象的确定写入：whole 是每个下标都写过；patterns 是肯定每个元素都写过的区域
++    struct Defined {
++      bool whole{false};
++      std::vector<AccessRegion> patterns;
++    };
++    // 按 buffer 对象记，不按存储等价类：同一个存储的不同 buffer 对象下标空间可能不同
++    using State = std::unordered_map<const tir::BufferNode *, Defined>;
++    static constexpr size_t kMaxPatterns = 64;
++
++    void Fail(const std::string &message) {
++      if (failed_) {
++        return;
++      }
++      failed_ = true;
++      std::string where = "<top>";
++      for (const std::string &item : path_) {
++        where += " > " + item;
++      }
++      reason_ = message + " (statement path: " + where + ")";
++    }
++
++    static std::string Describe(const tir::Stmt &stmt) {
++      if (const auto *op = stmt.as<tir::ForNode>()) {
++        const std::optional<int64_t> extent =
++            ThreadPartitionStaticInt(op->extent);
++        return "For(kind " + std::to_string(static_cast<int>(op->kind)) +
++               ", extent " + (extent.has_value()
++                                  ? std::to_string(extent.value())
++                                  : "dynamic") +
++               ")";
++      }
++      if (const auto *op = stmt.as<tir::BufferStoreNode>()) {
++        return "BufferStore(" + std::string(op->buffer->name) + ")";
++      }
++      if (stmt.as<tir::IfThenElseNode>() != nullptr) {
++        return "IfThenElse";
++      }
++      if (stmt.as<tir::EvaluateNode>() != nullptr) {
++        return "Evaluate";
++      }
++      if (stmt.as<tir::LetStmtNode>() != nullptr) {
++        return "LetStmt";
++      }
++      return ThreadPartitionTypeName(stmt.get());
++    }
++
++    static std::string CallDescription(const tir::CallNode *op) {
++      const auto *op_node = op->op.as<OpNode>();
++      if (op_node != nullptr) {
++        return std::string(op_node->name);
++      }
++      const auto *name = !op->args.empty()
++                             ? op->args[0].as<tir::StringImmNode>()
++                             : nullptr;
++      return name != nullptr ? std::string("call_extern ") +
++                                     std::string(name->value)
++                             : std::string("<builtin call>");
++    }
++
++    // 只接受纯函数调用；原子、同步、call_extern（已知是纯换算的两个除外）都不接受
++    static bool IsReplaySafeCall(const tir::CallNode *op) {
++      return IsSupportedUnaryMathCall(op) ||
++             IsSupportedUnaryIntrinsicCall(op) ||
++             IsSupportedBinaryIntrinsicCall(op) || IsIfThenElseCall(op) ||
++             IsInfinityCall(op) || IsSupportedBitcastCall(op) ||
++             IsSupportedPackedX2IntrinsicCall(op) ||
++             IsSupportedIEEEFmaCall(op) || IsSupportedIEEEReciprocalCall(op) ||
++             IsFloat2HalfRZCallExtern(op) || IsFastFloatDivideCallExtern(op) ||
++             IsSupportedUInt32BinaryCallExtern(op);
++    }
++
++    PrimExpr SubstituteLets(const PrimExpr &expr) const {
++      return lets_.empty() ? expr : tir::Substitute(expr, lets_);
++    }
++
++    // 把 b 换成与 a 相同的整数类型（下标可能混用 int32 / int64）
++    static PrimExpr SameIndexType(const PrimExpr &expr, DataType dtype) {
++      return expr.dtype() == dtype ? expr : tir::Cast(dtype, expr);
++    }
++
++    // 区域的下标和长度里是否用到某个变量
++    bool RegionUsesVar(const AccessRegion &region, const tir::Var &var) const {
++      for (const PrimExpr &expr : region.indices) {
++        if (outer_->ExprUsesVar(expr, var)) {
++          return true;
++        }
++      }
++      for (const PrimExpr &expr : region.extents) {
++        if (outer_->ExprUsesVar(expr, var)) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    static AccessRegion ElementRegion(const tir::Buffer &buffer,
++                                      const ffi::Array<PrimExpr> &indices) {
++      AccessRegion region;
++      region.buffer = buffer;
++      ffi::Array<PrimExpr> region_indices, region_extents;
++      for (const PrimExpr &index : indices) {
++        // 向量下标（Ramp / Broadcast）的范围这里不展开，按不确切处理
++        if (index.as<tir::RampNode>() != nullptr ||
++            index.as<tir::BroadcastNode>() != nullptr ||
++            index.dtype().lanes() != 1) {
++          region.exact = false;
++        }
++        region_indices.push_back(index);
++        region_extents.push_back(IntImm(index.dtype().element_of(), 1));
++      }
++      region.indices = region_indices;
++      region.extents = region_extents;
++      return region;
++    }
++
++    // tile 调用的 buffer 参数所描述的区域。参数不是 buffer 时 exact 为 false、buffer 为空。
++    static AccessRegion OperandRegion(const PrimExpr &operand) {
++      AccessRegion region;
++      const auto *call = operand.as<tir::CallNode>();
++      if (call != nullptr && call->op.same_as(tl::RegionOp::Get())) {
++        tl::RegionOp op(call->args);
++        region.buffer = op->GetBuffer();
++        ffi::Array<PrimExpr> region_indices, region_extents;
++        for (const Range &range : op->GetRanges()) {
++          if (range->min.dtype().lanes() != 1 ||
++              range->extent.dtype().lanes() != 1) {
++            region.exact = false;
++          }
++          region_indices.push_back(range->min);
++          region_extents.push_back(range->extent);
++        }
++        region.indices = region_indices;
++        region.extents = region_extents;
++        return region;
++      }
++      // 普通 BufferLoad：下标是步长为 1 的 Ramp 时它表示 [base, base + lanes)，其余下标表示一个元素
++      // （同 NormalizeToBufferRegion）
++      const auto *load = operand.as<tir::BufferLoadNode>();
++      if (load != nullptr) {
++        region.buffer = load->buffer;
++        ffi::Array<PrimExpr> region_indices, region_extents;
++        for (const PrimExpr &index : load->indices) {
++          const auto *ramp = index.as<tir::RampNode>();
++          const auto *lanes =
++              ramp != nullptr ? ramp->lanes.as<tir::IntImmNode>() : nullptr;
++          if (ramp != nullptr && tir::is_one(ramp->stride) &&
++              lanes != nullptr && lanes->value > 0) {
++            region_indices.push_back(ramp->base);
++            region_extents.push_back(ramp->lanes);
++          } else if (ramp == nullptr && index.dtype().lanes() == 1) {
++            region_indices.push_back(index);
++            region_extents.push_back(IntImm(index.dtype(), 1));
++          } else {
++            region.exact = false;
++          }
++        }
++        region.indices = region_indices;
++        region.extents = region_extents;
++        return region;
++      }
++      region.exact = false;
++      return region;
++    }
++
++    // 访问区域的下标和长度里代入 let 绑定
++    void ResolveLetsInRegion(AccessRegion *region) const {
++      if (lets_.empty()) {
++        return;
++      }
++      ffi::Array<PrimExpr> indices, extents;
++      for (const PrimExpr &expr : region->indices) {
++        indices.push_back(SubstituteLets(expr));
++      }
++      for (const PrimExpr &expr : region->extents) {
++        extents.push_back(SubstituteLets(expr));
++      }
++      region->indices = indices;
++      region->extents = extents;
++    }
++
++    // index 是否落在 [base, base + extent) 里
++    bool IndexWithin(const PrimExpr &index, const PrimExpr &base,
++                     const PrimExpr &extent) const {
++      const DataType dtype = index.dtype();
++      const PrimExpr base_typed = SameIndexType(base, dtype);
++      const PrimExpr extent_typed = SameIndexType(extent, dtype);
++      return analyzer_.CanProve(tir::GE(index, base_typed)) &&
++             analyzer_.CanProve(
++                 tir::LT(index, tir::Add(base_typed, extent_typed)));
++    }
++
++    // 区域的第 k 维最后一个下标（长度非负时）
++    static PrimExpr LastIndex(const AccessRegion &region, size_t k) {
++      const PrimExpr &index = region.indices[k];
++      return tir::Add(
++          index,
++          tir::Sub(SameIndexType(region.extents[k], index.dtype()),
++                        IntImm(index.dtype(), 1)));
++    }
++
++    // outer 是否完整覆盖 inner
++    bool RegionContains(const AccessRegion &outer,
++                        const AccessRegion &inner) const {
++      if (!outer.exact || !inner.exact ||
++          outer.indices.size() != inner.indices.size()) {
++        return false;
++      }
++      for (size_t k = 0; k < inner.indices.size(); ++k) {
++        if (!IndexWithin(inner.indices[k], outer.indices[k],
++                         outer.extents[k]) ||
++            !IndexWithin(LastIndex(inner, k), outer.indices[k],
++                         outer.extents[k])) {
++          return false;
++        }
++      }
++      return true;
++    }
++
++    bool CoversWholeBuffer(const AccessRegion &region) const {
++      if (!region.exact || !region.buffer.defined() ||
++          region.indices.size() != region.buffer->shape.size()) {
++        return false;
++      }
++      for (size_t k = 0; k < region.indices.size(); ++k) {
++        const PrimExpr &shape = region.buffer->shape[k];
++        const DataType dtype = shape.dtype();
++        if (!analyzer_.CanProveEqual(SameIndexType(region.indices[k], dtype),
++                                     IntImm(dtype, 0)) ||
++            !analyzer_.CanProveEqual(SameIndexType(region.extents[k], dtype),
++                                     shape)) {
++          return false;
++        }
++      }
++      return true;
++    }
++
++    bool Covered(const Defined &state, const AccessRegion &region) const {
++      if (state.whole) {
++        return true;
++      }
++      // 带类型转换、又证明不了转换保值的读取：不能拿区间分析去判断它在不在某块区域里
++      if (!RegionIsSound(region)) {
++        return false;
++      }
++      for (const AccessRegion &pattern : state.patterns) {
++        if (RegionContains(pattern, region)) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    static bool HasSerial(const Defined &state, uint64_t serial) {
++      for (const AccessRegion &pattern : state.patterns) {
++        if (pattern.serial == serial) {
++          return true;
++        }
++      }
++      return false;
++    }
++
++    static void AddPattern(Defined *state, const AccessRegion &pattern) {
++      if (state->patterns.size() < kMaxPatterns) {
++        state->patterns.push_back(pattern);
++      }
++    }
++
++    using Wide = __int128;   // 范围运算用：int64 类型的范围 [-2^63, 2^63 - 1] 也要能表示
++
++    // 整数类型能表示的范围 [lo, hi]。不是整数类型，或者位宽大于 64 时返回 false。
++    static bool TypeRange(DataType dtype, Wide *lo, Wide *hi) {
++      if (dtype.is_bool()) {
++        *lo = 0;
++        *hi = 1;
++        return true;
++      }
++      const bool is_int = dtype.is_int();
++      const bool is_uint = dtype.is_uint();
++      const int bits = dtype.bits();
++      if ((!is_int && !is_uint) || bits <= 0 || bits > 64) {
++        return false;
++      }
++      const Wide sign = is_int ? (Wide{1} << (bits - 1)) : 0;
++      *lo = -sign;
++      *hi = (Wide{1} << (bits - (is_int ? 1 : 0))) - 1;
++      return true;
++    }
++
++    // 表达式里是否有类型转换
++    static bool ContainsCast(const PrimExpr &expr) {
++      bool found = false;
++      tir::PostOrderVisit(expr, [&](const ObjectRef &node) {
++        found = found || node.as<tir::CastNode>() != nullptr;
++      });
++      return found;
++    }
++
++    // 表达式在整个迭代域上的数学取值范围 [lo, hi]。这是一条证明，不是一个估计：只有当表达式里的每个整数
++    // 运算（+、-、×）的结果都落在它的类型能表示的范围里（不回绕）、每个类型转换都保值（被转换的值落在
++    // 目标类型能表示的范围里，不变号）时才返回 true；证明不了时返回 false。
++    //
++    // 为什么要自己证明：TVM 的区间分析把 Cast 的范围算成“值的范围与目标类型范围的交集”，把 +、-、× 按
++    // 数学运算算，都不考虑回绕。对会回绕的转换（Cast("uint8", i + 254) 在 i = 2 时得到 0，它却说范围是
++    // [254, 255]），它给出的不是实际取值的范围，建立在它上面的结论也就不可信。
++    //
++    // 变量的范围：循环变量在 VisitStmt_(ForNode) 里绑定过，取绑定的范围；别的变量取它的类型能表示的范围——
++    // 任何实际值都落在里面，结论仍然成立，只是运算稍大就证明不了“不回绕”。
++    bool ValueRange(const PrimExpr &expr, Wide *lo, Wide *hi) const {
++      if (expr.dtype().lanes() != 1) {
++        return false;
++      }
++      Wide type_lo, type_hi;
++      if (!TypeRange(expr.dtype(), &type_lo, &type_hi)) {
++        return false;
++      }
++      if (const auto *node = expr.as<tir::IntImmNode>()) {
++        *lo = *hi = static_cast<Wide>(node->value);
++        return true;
++      }
++      if (const auto *node = expr.as<tir::CastNode>()) {
++        Wide value_lo, value_hi;
++        if (!ValueRange(node->value, &value_lo, &value_hi) ||
++            value_lo < type_lo || value_hi > type_hi) {
++          return false;       // 被转换的值可能越界（回绕）或者变号：转换不保值
++        }
++        *lo = value_lo;
++        *hi = value_hi;
++        return true;
++      }
++      Wide left_lo, left_hi, right_lo, right_hi;
++      if (const auto *node = expr.as<tir::AddNode>()) {
++        if (!ValueRange(node->a, &left_lo, &left_hi) ||
++            !ValueRange(node->b, &right_lo, &right_hi)) {
++          return false;
++        }
++        *lo = left_lo + right_lo;
++        *hi = left_hi + right_hi;
++      } else if (const auto *node = expr.as<tir::SubNode>()) {
++        if (!ValueRange(node->a, &left_lo, &left_hi) ||
++            !ValueRange(node->b, &right_lo, &right_hi)) {
++          return false;
++        }
++        *lo = left_lo - right_hi;
++        *hi = left_hi - right_lo;
++      } else if (const auto *node = expr.as<tir::MulNode>()) {
++        if (!ValueRange(node->a, &left_lo, &left_hi) ||
++            !ValueRange(node->b, &right_lo, &right_hi)) {
++          return false;
++        }
++        const Wide products[4] = {left_lo * right_lo, left_lo * right_hi,
++                                  left_hi * right_lo, left_hi * right_hi};
++        *lo = *hi = products[0];
++        for (const Wide product : products) {
++          if (product < *lo) {
++            *lo = product;
++          }
++          if (product > *hi) {
++            *hi = product;
++          }
++        }
++      } else if (expr.as<tir::VarNode>() != nullptr || !ContainsCast(expr)) {
++        // 变量，或者不含类型转换的其它节点（除法、取模、max / min…）：范围取自区间分析。
++        // 位宽 64 的类型在区间分析里是无穷大，变量这时取它的类型范围。
++        const arith::ConstIntBound bound = analyzer_.const_int_bound(expr);
++        if (bound->min_value == arith::ConstIntBound::kNegInf ||
++            bound->max_value == arith::ConstIntBound::kPosInf) {
++          if (expr.as<tir::VarNode>() == nullptr) {
++            return false;
++          }
++          *lo = type_lo;
++          *hi = type_hi;
++          return true;
++        }
++        *lo = static_cast<Wide>(bound->min_value);
++        *hi = static_cast<Wide>(bound->max_value);
++      } else {
++        return false;        // 其它节点里还有类型转换：不逐个辨认
++      }
++      // 回绕检查：运算结果必须落在类型能表示的范围里
++      return *lo >= type_lo && *hi <= type_hi;
++    }
++
++    // 区间的下标和长度里如果有类型转换，要求每个转换都保值、运算都不回绕（ValueRange），区间分析对它们的
++    // 结论才可信。不含类型转换的表达式不额外要求。
++    bool RegionIsSound(const AccessRegion &region) const {
++      Wide lo, hi;
++      for (const PrimExpr &expr : region.indices) {
++        if (ContainsCast(expr) && !ValueRange(expr, &lo, &hi)) {
++          return false;
++        }
++      }
++      for (const PrimExpr &expr : region.extents) {
++        if (ContainsCast(expr) && !ValueRange(expr, &lo, &hi)) {
++          return false;
++        }
++      }
++      return true;
++    }
++
++    // 能不能相信区间分析对某个条件的证明（谓词恒真、迭代值落在取值范围里）。
++    // 条件里有类型转换时不相信，理由同 ValueRange。
++    bool Prove(const PrimExpr &condition) const {
++      return !ContainsCast(condition) && analyzer_.CanProve(condition);
++    }
++
++    // 把下标表达式写成 coefficient * var + remainder：coefficient 是整数常数，
++    // remainder 不含 var。
++    // remainder 里可以有外层的循环变量、函数参数。不是这个形式时返回 false：var 出现在除法、取模、
++    // max / min、调用等非线性项里，或者与一个不是常数的因子相乘（例如 i * n）。
++    // 只拆 var 这一个循环变量，不代入外层循环变量的取值范围：外层各次迭代的写入不能算到当前迭代头上。
++    bool SplitLoopCoefficient(const PrimExpr &expr, const tir::Var &var,
++                              int64_t *coefficient,
++                              PrimExpr *remainder) const {
++      if (expr.dtype().lanes() != 1) {
++        return false;
++      }
++      if (const auto *node = expr.as<tir::VarNode>()) {
++        *coefficient = node == var.get() ? 1 : 0;
++        // 下标就是循环变量本身时余项是 0；别的变量整个算余项
++        *remainder = node == var.get() ? PrimExpr(IntImm(expr.dtype(), 0))
++                                       : expr;
++        return true;
++      }
++      if (expr.as<tir::IntImmNode>() != nullptr) {
++        *coefficient = 0;
++        *remainder = expr;
++        return true;
++      }
++      auto combine = [&](const PrimExpr &left, const PrimExpr &right,
++                         int64_t sign) {
++        int64_t left_coefficient = 0;
++        int64_t right_coefficient = 0;
++        PrimExpr left_remainder;
++        PrimExpr right_remainder;
++        if (!SplitLoopCoefficient(left, var, &left_coefficient,
++                                  &left_remainder) ||
++            !SplitLoopCoefficient(right, var, &right_coefficient,
++                                  &right_remainder)) {
++          return false;
++        }
++        *coefficient = left_coefficient + sign * right_coefficient;
++        if (sign > 0) {
++          *remainder = tir::Add(left_remainder, right_remainder);
++        } else {
++          *remainder = tir::Sub(left_remainder, right_remainder);
++        }
++        return true;
++      };
++      if (const auto *node = expr.as<tir::AddNode>()) {
++        return combine(node->a, node->b, 1);
++      }
++      if (const auto *node = expr.as<tir::SubNode>()) {
++        return combine(node->a, node->b, -1);
++      }
++      if (const auto *node = expr.as<tir::MulNode>()) {
++        // factor * other = (factor * c) * var + factor * r
++        const auto *left = node->a.as<tir::IntImmNode>();
++        const auto *right = node->b.as<tir::IntImmNode>();
++        if (left == nullptr && right == nullptr) {
++          return false;
++        }
++        const bool left_is_factor = left != nullptr;
++        const PrimExpr &factor = left_is_factor ? node->a : node->b;
++        const PrimExpr &other = left_is_factor ? node->b : node->a;
++        if (!SplitLoopCoefficient(other, var, coefficient, remainder)) {
++          return false;
++        }
++        const PrimExpr other_remainder = *remainder;
++        const bool uses = *coefficient != 0;
++        *coefficient = (*coefficient) * factor.as<tir::IntImmNode>()->value;
++        if (!uses) {
++          *remainder = expr;             // other 不含 var：整个乘法就是余项
++        } else if (*coefficient == 0) {
++          *remainder = IntImm(expr.dtype(), 0);   // 因子是 0
++        } else {
++          *remainder = tir::Mul(factor, other_remainder);
++        }
++        return true;
++      }
++      if (const auto *node = expr.as<tir::CastNode>()) {
++        if (!SplitLoopCoefficient(node->value, var, coefficient,
++                                  remainder)) {
++          return false;
++        }
++        if (*coefficient == 0) {
++          // 不含 var：整个转换就是余项，它取什么值就是什么值
++          *remainder = expr;
++          return true;
++        }
++        // 含 var：只有转换在整个迭代域上都保值时，Cast(T, c * v + r) 才等于 c * v + Cast(T, r)。
++        // 被转换的值只要有可能越界（回绕）或者变号，结果就不再是 v 的线性函数，不能沿用步长。
++        Wide value_lo, value_hi;
++        if (!ValueRange(expr, &value_lo, &value_hi)) {
++          return false;
++        }
++        *remainder = tir::Cast(node->dtype, *remainder);
++        return true;
++      }
++      if (outer_->ExprUsesVar(expr, var)) {
++        return false;
++      }
++      *coefficient = 0;
++      *remainder = expr;
++      return true;
++    }
++
++    // 循环出口处（循环至少执行一次）的确定写入：把循环体里的一条确定写入 written 换算成循环之后的区域，
++    // 结果放在 *after。written 的各维是 [indices[k], indices[k] + extents[k])，
++    // 各次迭代里下标随循环变量 v 变化。
++    //   各维都不依赖 v：每次迭代写的是同一块区域，循环之后仍然成立。
++    //   否则必须能证明各次迭代写过的元素合起来恰好铺满一块连续区域，才换算：
++    //     - 只有一个维度的下标依赖 v。两个维度的下标由同一个 v 决定时，各维分别取范围会把没写到的元素
++    //       也包进来（y[i, i] 只写对角线，外接矩形是整个矩阵）；
++    //     - 各维的长度都是不依赖 v 的常数；
++    //     - 那个下标是 c * v + r（c 是非零整数常数，r 不含 v），并且长度 e 不小于 |c|：相邻两次迭代
++    //       写到的范围相接或重叠，没有空洞（y[2 * i] 每次只写一个元素，中间隔着没写的元素）；
++    //     - 下标里的整数运算在整个迭代域上都不回绕，类型转换都保值（ValueRange）：
++    //       Cast("uint8", i + 254) 在 i = 2 时得到 0，不是 i 的线性函数；
++    //     - 循环下界和余项的取值范围已知，换算出来的区域落在下标类型能表示的范围里。
++    //   满足时各次迭代合起来写过的正好是 [c * lo + r, c * lo + r + |c| * (n - 1) + e)，
++    //   lo 是循环下界，n 是次数。
++    //   lo 和 r 里可以有外层循环变量，原样保留。
++    // 证明不了的返回 false，调用方丢弃这条确定写入（循环之前已有的确定写入不受影响）。
++    bool WriteAfterLoop(const AccessRegion &written, const tir::Var &loop_var,
++                        const PrimExpr &lower, int64_t trips,
++                        AccessRegion *after) const {
++      *after = written;
++      int dimension = -1;
++      for (size_t k = 0; k < written.indices.size(); ++k) {
++        if (outer_->ExprUsesVar(written.extents[k], loop_var)) {
++          return false;
++        }
++        if (!outer_->ExprUsesVar(written.indices[k], loop_var)) {
++          continue;
++        }
++        if (dimension >= 0) {
++          return false;
++        }
++        dimension = static_cast<int>(k);
++      }
++      if (dimension < 0) {
++        return true;
++      }
++      int64_t coefficient = 0;
++      PrimExpr remainder;
++      if (!SplitLoopCoefficient(written.indices[dimension], loop_var,
++                                &coefficient, &remainder) ||
++          coefficient == 0) {
++        return false;
++      }
++      const auto *extent = written.extents[dimension].as<tir::IntImmNode>();
++      const Wide magnitude = coefficient < 0 ? -static_cast<Wide>(coefficient)
++                                             : static_cast<Wide>(coefficient);
++      if (extent == nullptr ||
++          static_cast<Wide>(extent->value) < magnitude) {
++        return false;
++      }
++      // 下标在整个迭代域上不回绕、转换都保值；循环下界和余项的取值范围已知。证明不了就丢弃这条确定写入
++      // （循环之前已有的确定写入不受影响）。
++      Wide index_lo, index_hi;
++      Wide lower_lo, lower_hi, remainder_lo, remainder_hi;
++      if (!ValueRange(written.indices[dimension], &index_lo, &index_hi) ||
++          !ValueRange(lower, &lower_lo, &lower_hi) ||
++          !ValueRange(remainder, &remainder_lo, &remainder_hi)) {
++        return false;
++      }
++      // 换算结果建在下标自己的类型上。下界和余项都是常数时直接算出常数：c > 0 时范围从第一次迭代
++      // 的下标开始，c < 0 时从最后一次迭代的下标开始
++      const DataType dtype = written.indices[dimension].dtype();
++      if (!dtype.is_int() && !dtype.is_uint()) {
++        return false;
++      }
++      const int64_t first_iteration =
++          coefficient > 0 ? 0 : trips - 1;
++      // 循环下界和余项都只取一个值时直接算出常数，否则保留表达式
++      const bool constant =
++          lower_lo == lower_hi && remainder_lo == remainder_hi;
++      PrimExpr start;
++      if (!constant) {
++        start = SameIndexType(lower, dtype);
++        if (first_iteration != 0) {
++          start = tir::Add(start, IntImm(dtype, first_iteration));
++        }
++      }
++      // 各次迭代合起来写过的范围：起点在 [base_lo, base_hi]，长度是 span。
++      // c > 0 时起点是第一次迭代的下标，c < 0 时是最后一次迭代的下标；c < 0 时循环下界越大下标越小
++      const Wide first_lo = lower_lo + first_iteration;
++      const Wide first_hi = lower_hi + first_iteration;
++      const Wide base_lo = (coefficient > 0
++                                ? static_cast<Wide>(coefficient) * first_lo
++                                : static_cast<Wide>(coefficient) * first_hi) +
++                           remainder_lo;
++      const Wide base_hi = (coefficient > 0
++                                ? static_cast<Wide>(coefficient) * first_hi
++                                : static_cast<Wide>(coefficient) * first_lo) +
++                           remainder_hi;
++      const Wide span =
++          magnitude * (static_cast<Wide>(trips) - 1) + extent->value;
++      Wide type_lo, type_hi;
++      // 长度要能写成 IntImm（int64）
++      const Wide int64_max = (Wide{1} << 63) - 1;
++      if (!TypeRange(dtype, &type_lo, &type_hi) || base_lo < type_lo ||
++          base_hi + span - 1 > type_hi || span > int64_max) {
++        return false;        // 换算出来的区域超出了下标类型能表示的范围
++      }
++      if (!constant) {
++        // 起点表达式建在下标类型上：循环下界、系数乘循环下界、余项各自换到下标类型都必须保值
++        // （合起来 c * v + r 保值，并不说明 r 单独也落在下标类型的范围里：Cast("uint8", i - 200)
++        // 在 i = 200..203 时是 0..3，而 -200 单独转成 uint8 会回绕）
++        const Wide scale = static_cast<Wide>(coefficient);
++        if (first_lo < type_lo || first_hi > type_hi ||
++            remainder_lo < type_lo || remainder_hi > type_hi ||
++            std::min(scale * first_lo, scale * first_hi) < type_lo ||
++            std::max(scale * first_lo, scale * first_hi) > type_hi) {
++          return false;
++        }
++      }
++      ffi::Array<PrimExpr> indices, extents;
++      for (size_t k = 0; k < written.indices.size(); ++k) {
++        if (static_cast<int>(k) != dimension) {
++          indices.push_back(written.indices[k]);
++          extents.push_back(written.extents[k]);
++          continue;
++        }
++        if (constant) {
++          indices.push_back(
++              IntImm(dtype, static_cast<int64_t>(base_lo)));
++        } else {
++          indices.push_back(tir::Add(
++              tir::Mul(IntImm(dtype, coefficient), start),
++              SameIndexType(remainder, dtype)));
++        }
++        extents.push_back(IntImm(written.extents[dimension].dtype(),
++                                 static_cast<int64_t>(span)));
++      }
++      after->indices = indices;
++      after->extents = extents;
++      return true;
++    }
++
++    // 循环出口（至少执行一次）：循环之前已有的确定写入原样保留；循环体里的确定写入按 WriteAfterLoop
++    // 换算，换不出来的丢弃。循环体结束时“整个 buffer 都写过”的标记同样成立（最后一次迭代写过的）。
++    static State AfterLoop(const State &saved, const State &body,
++                           const ReplayEquivalenceAnalyzer &self,
++                           const tir::Var &loop_var, const PrimExpr &lower,
++                           int64_t trips) {
++      State result = saved;
++      for (const auto &entry : body) {
++        Defined &target = result[entry.first];
++        if (entry.second.whole) {
++          target.whole = true;
++        }
++        const auto saved_it = saved.find(entry.first);
++        for (const AccessRegion &pattern : entry.second.patterns) {
++          if (saved_it != saved.end() &&
++              HasSerial(saved_it->second, pattern.serial)) {
++            continue;
++          }
++          AccessRegion after;
++          if (!self.WriteAfterLoop(pattern, loop_var, lower, trips,
++                                   &after)) {
++            continue;
++          }
++          if (self.CoversWholeBuffer(after)) {
++            target.whole = true;
++          } else {
++            AddPattern(&target, after);
++          }
++        }
++      }
++      return result;
++    }
++
++    // 分支汇合：两臂都覆盖的定义才保留
++    static State MergeBranches(const State &then_state,
++                               const State &else_state) {
++      State result;
++      for (const auto &entry : then_state) {
++        const auto other = else_state.find(entry.first);
++        if (other == else_state.end()) {
++          continue;
++        }
++        Defined merged;
++        merged.whole = entry.second.whole && other->second.whole;
++        for (const AccessRegion &pattern : entry.second.patterns) {
++          if (HasSerial(other->second, pattern.serial)) {
++            merged.patterns.push_back(pattern);
++          }
++        }
++        result.emplace(entry.first, std::move(merged));
++      }
++      return result;
++    }
++
++    void OnRead(const AccessRegion &region) {
++      if (failed_) {
++        return;
++      }
++      if (!region.buffer.defined()) {
++        Fail("reads a buffer operand that cannot be recognized");
++        return;
++      }
++      // 确定写入按 buffer 对象查（同一个存储的别的 buffer 对象写过的，不算这个对象读过）
++      const auto it = defined_.find(region.buffer.get());
++      if (it != defined_.end() && Covered(it->second, region)) {
++        return;
++      }
++      if (may_write_storages_.count(
++              storage_.StorageRoot(region.buffer)) != 0) {
++        Fail("reads '" + std::string(region.buffer->name) +
++             "' before this pass defines it (" +
++             (it == defined_.end()
++                  ? "nothing of it was written earlier in this pass"
++                  : "only part of it was written earlier in this pass") +
++             "), while the same statements also write it");
++      }
++    }
++
++    void OnWrite(const AccessRegion &region) {
++      if (failed_ || !region.buffer.defined()) {
++        return;
++      }
++      // 范围不确切，或者带类型转换而证明不了转换保值：不记确定写入（这个存储仍在可能写入的集合里）
++      if (!region.exact || !RegionIsSound(region)) {
++        return;
++      }
++      Defined &state = defined_[region.buffer.get()];
++      if (CoversWholeBuffer(region)) {
++        state.whole = true;
++        return;
++      }
++      AccessRegion pattern = region;
++      pattern.serial = ++serial_;
++      AddPattern(&state, pattern);
++    }
++
++    void VisitStmt_(const tir::SeqStmtNode *op) final {
++      for (const tir::Stmt &child : op->seq) {
++        if (failed_) {
++          return;
++        }
++        this->VisitStmt(child);
++      }
++    }
++
++    void VisitStmt_(const tir::EvaluateNode *op) final {
++      if (!failed_) {
++        this->VisitExpr(op->value);
++      }
++    }
++
++    // 先算右值和下标，再写
++    void VisitStmt_(const tir::BufferStoreNode *op) final {
++      if (failed_) {
++        return;
++      }
++      this->VisitExpr(op->value);
++      for (const PrimExpr &index : op->indices) {
++        this->VisitExpr(index);
++      }
++      // 带谓词的存储只在谓词为真时才写。谓词不能证明恒真时，写到哪里并不确定：不记确定写入
++      // （这个存储仍然在可能写入的集合里，之后在本遍里读它会被拒绝）
++      bool unconditional = true;
++      if (op->predicate.defined()) {
++        this->VisitExpr(op->predicate.value());
++        unconditional =
++            !failed_ && Prove(SubstituteLets(op->predicate.value()));
++      }
++      if (failed_ || !unconditional) {
++        return;
++      }
++      AccessRegion region = ElementRegion(op->buffer, op->indices);
++      ResolveLetsInRegion(&region);
++      OnWrite(region);
++    }
++
++    void VisitStmt_(const tir::ForNode *op) final {
++      if (failed_) {
++        return;
++      }
++      if (op->thread_binding.defined() ||
++          !IsSupportedGeneralLoopKind(op->kind) ||
++          (op->step.defined() && !tir::is_one(op->step.value()))) {
++        Fail("a loop that is thread-bound or of an unsupported kind");
++        return;
++      }
++      this->VisitExpr(op->min);
++      this->VisitExpr(op->extent);
++      if (op->step.defined()) {
++        this->VisitExpr(op->step.value());
++      }
++      if (failed_) {
++        return;
++      }
++      // 循环变量的取值范围交给区间分析，后面的“是否落在已定义区域里”用它证明
++      analyzer_.Bind(op->loop_var,
++                     Range(SubstituteLets(op->min),
++                                SubstituteLets(op->extent)),
++                     /*allow_override=*/true);
++      path_.push_back(Describe(tvm::ffi::GetRef<tir::Stmt>(op)));
++      const State saved = defined_;
++      this->VisitStmt(op->body);
++      path_.pop_back();
++      if (failed_) {
++        return;
++      }
++      // 循环可能一次也不执行（次数不是静态值，或者是 0）时，出口状态回到入口：循环体里的写入不能当作发生过
++      const std::optional<int64_t> trips =
++          ThreadPartitionStaticInt(SubstituteLets(op->extent));
++      defined_ = trips.has_value() && trips.value() > 0
++                     ? AfterLoop(saved, defined_, *this, op->loop_var,
++                                 SubstituteLets(op->min), trips.value())
++                     : saved;
++    }
++
++    void VisitStmt_(const tir::IfThenElseNode *op) final {
++      if (failed_) {
++        return;
++      }
++      this->VisitExpr(op->condition);
++      if (failed_) {
++        return;
++      }
++      path_.push_back("IfThenElse");
++      const State base = defined_;
++      this->VisitStmt(op->then_case);
++      const State then_state = defined_;
++      defined_ = base;
++      if (op->else_case.defined()) {
++        this->VisitStmt(op->else_case.value());
++      }
++      const State else_state = defined_;
++      defined_ = MergeBranches(then_state, else_state);
++      path_.pop_back();
++    }
++
++    void VisitStmt_(const tir::LetStmtNode *op) final {
++      if (failed_) {
++        return;
++      }
++      this->VisitExpr(op->value);
++      if (failed_) {
++        return;
++      }
++      const ffi::Map<tir::Var, PrimExpr> saved = lets_;
++      lets_.Set(op->var, SubstituteLets(op->value));
++      path_.push_back("LetStmt");
++      this->VisitStmt(op->body);
++      path_.pop_back();
++      lets_ = saved;
++    }
++
++    void VisitStmt_(const tir::AttrStmtNode *op) final {
++      if (failed_) {
++        return;
++      }
++      bool ok = op->attr_key == tir::attr::tilelang_assume;
++      if (op->attr_key == tir::attr::thread_extent) {
++        const std::optional<int64_t> unit =
++            op->node.as<tir::IterVarNode>() != nullptr
++                ? ThreadPartitionStaticInt(op->value)
++                : std::nullopt;
++        ok = unit.has_value() && unit.value() == 1;
++      }
++      if (!ok) {
++        Fail("attribute '" + std::string(op->attr_key) + "'");
++        return;
++      }
++      this->VisitExpr(op->value);
++      if (!failed_) {
++        this->VisitStmt(op->body);
++      }
++    }
++
++    void VisitStmt_(const tir::AllocateNode *op) final {
++      if (failed_) {
++        return;
++      }
++      this->VisitExpr(op->condition);
++      for (const PrimExpr &extent : op->extents) {
++        this->VisitExpr(extent);
++      }
++      if (!failed_) {
++        this->VisitStmt(op->body);
++      }
++    }
++
++    void VisitStmt_(const tir::BufferRealizeNode *op) final {
++      if (failed_) {
++        return;
++      }
++      for (const Range &bound : op->bounds) {
++        this->VisitExpr(bound->min);
++        this->VisitExpr(bound->extent);
++      }
++      this->VisitExpr(op->condition);
++      if (!failed_) {
++        this->VisitStmt(op->body);
++      }
++    }
++
++    void VisitStmt_(const tir::AssertStmtNode *op) final {
++      if (failed_) {
++        return;
++      }
++      this->VisitExpr(op->condition);
++      if (!failed_) {
++        this->VisitStmt(op->body);
++      }
++    }
++
++    // 语句内部的块：只接受没有 init、没有 match_buffer、全部是数据迭代的那种
++    void VisitStmt_(const tir::BlockRealizeNode *op) final {
++      if (failed_) {
++        return;
++      }
++      const auto *block = op->block.as<tir::BlockNode>();
++      if (block == nullptr || block->init.defined() ||
++          !block->match_buffers.empty() ||
++          block->iter_vars.size() != op->iter_values.size()) {
++        Fail("a block with an init region or match_buffers");
++        return;
++      }
++      // 块体只在谓词为真、并且每个迭代值都落在对应迭代变量的取值范围里时才执行
++      bool unconditional = true;
++      for (size_t k = 0; k < op->iter_values.size(); ++k) {
++        this->VisitExpr(op->iter_values[k]);
++        const Range &dom = block->iter_vars[k]->dom;
++        if (!dom.defined()) {
++          continue;
++        }
++        const PrimExpr value = SubstituteLets(op->iter_values[k]);
++        const DataType dtype = value.dtype();
++        const PrimExpr low = SameIndexType(dom->min, dtype);
++        const PrimExpr high =
++            tir::Add(low, SameIndexType(dom->extent, dtype));
++        unconditional = unconditional &&
++                        Prove(tir::And(tir::GE(value, low),
++                                       tir::LT(value, high)));
++      }
++      this->VisitExpr(op->predicate);
++      if (failed_) {
++        return;
++      }
++      unconditional =
++          unconditional && Prove(SubstituteLets(op->predicate));
++      // 块的迭代变量就是它绑定的迭代值，同 let 一样代入：块体里的下标用的是外层的循环变量
++      const ffi::Map<tir::Var, PrimExpr> saved_lets = lets_;
++      for (size_t k = 0; k < op->iter_values.size(); ++k) {
++        lets_.Set(block->iter_vars[k]->var,
++                  SubstituteLets(op->iter_values[k]));
++      }
++      if (unconditional) {
++        this->VisitStmt(op->block);
++      } else {
++        // 块可能不执行：块体里的确定写入只有与块之前的一致时才保留（同没有 else 的分支）
++        const State base = defined_;
++        this->VisitStmt(op->block);
++        if (!failed_) {
++          defined_ = MergeBranches(defined_, base);
++        }
++      }
++      lets_ = saved_lets;
++    }
++
++    void VisitStmt_(const tir::BlockNode *op) final {
++      if (!failed_) {
++        this->VisitStmt(op->body);
++      }
++    }
++
++    // 这几种语句和表达式不参与分析，直接判为不等价
++    void VisitStmt_(const tir::WhileNode *op) final {
++      (void)op;
++      Fail("a while loop");
++    }
++
++    void VisitStmt_(const tir::AllocateConstNode *op) final {
++      (void)op;
++      Fail("a constant allocation");
++    }
++
++    void VisitStmt_(const tir::DeclBufferNode *op) final {
++      (void)op;
++      Fail("a buffer declaration");
++    }
++
++    void VisitExpr_(const tir::ProducerLoadNode *op) final {
++      (void)op;
++      Fail("a producer load");
++    }
++
++    void VisitExpr_(const tir::ReduceNode *op) final {
++      (void)op;
++      Fail("a reduce expression");
++    }
++
++    // 没有列出来的语句和表达式（声明、producer 的读写等）同样判为不等价，
++    // 不让访问器的默认处理直接报致命错误
++    void VisitStmtDefault_(const Object *op) final {
++      Fail("unsupported statement " + ThreadPartitionTypeName(op));
++    }
++
++    void VisitExprDefault_(const Object *op) final {
++      Fail("unsupported expression " + ThreadPartitionTypeName(op));
++    }
++
++    void VisitExpr_(const tir::BufferLoadNode *op) final {
++      if (failed_) {
++        return;
++      }
++      AccessRegion region = ElementRegion(op->buffer, op->indices);
++      ResolveLetsInRegion(&region);
++      OnRead(region);
++      tir::ExprVisitor::VisitExpr_(op);
++    }
++
++    void VisitExpr_(const tir::CallNode *op) final {
++      if (failed_) {
++        return;
++      }
++      if (op->op.same_as(tl::RegionOp::Get())) {
++        Fail("a tl.region that is not an argument of a tile op");
++        return;
++      }
++      llvm::StringRef name = ThreadPartitionCallName(op);
++      if (name.starts_with("tl.tileop.")) {
++        auto region_of = [&](size_t index) {
++          AccessRegion region = OperandRegion(op->args[index]);
++          ResolveLetsInRegion(&region);
++          return region;
++        };
++        if ((name == "tl.tileop.copy" || name == "tl.tileop.async_copy") &&
++            op->args.size() == 2) {
++          OnRead(region_of(0));
++          OnWrite(region_of(1));
++        } else if (name == "tl.tileop.fill" && op->args.size() >= 2) {
++          for (size_t i = 1; i < op->args.size(); ++i) {
++            this->VisitExpr(op->args[i]);
++          }
++          if (!failed_) {
++            OnWrite(region_of(0));
++          }
++        } else if (name == "tl.tileop.reduce" && op->args.size() == 5) {
++          const auto *clear = op->args[4].as<tir::IntImmNode>();
++          if (clear == nullptr || !clear->dtype.is_bool()) {
++            Fail("tile reduce whose clear flag is not a constant");
++            return;
++          }
++          OnRead(region_of(0));
++          AccessRegion output = region_of(1);
++          // clear=false 时归约结果累加到旧的输出上：先读后写
++          if (!clear->value) {
++            OnRead(output);
++          }
++          OnWrite(output);
++        } else {
++          Fail(std::string("cannot analyze tile op ") + name.str());
++        }
++        return;
++      }
++      if (!IsReplaySafeCall(op)) {
++        Fail("call with side effects or unknown semantics: " +
++             CallDescription(op));
++        return;
++      }
++      tir::ExprVisitor::VisitExpr_(op);
++    }
++
++   private:
++    const TIRToMLIRLowerer *outer_;
++    BufferStorageMap storage_;
++    mutable arith::Analyzer analyzer_;
++    std::unordered_set<const Object *> may_write_storages_;   // 可能写入的存储（按存储等价类）
++    State defined_;
++    ffi::Map<tir::Var, PrimExpr> lets_;
++    std::vector<std::string> path_;
++    uint64_t serial_{0};
++    bool failed_{false};
++    std::string reason_;
++  };
++
++  // 剥掉对分区分析透明的包装，返回最里面的一组语句。包装自己的表达式不能把线程变量带进来（C2）。
++  bool PeelThreadPartitionShell(
++      const tir::Stmt &phase, const tir::Var &thread_var,
++      std::vector<ThreadPartitionShellLayer> *layers,
++      ffi::Map<tir::Var, PrimExpr> *bindings, tir::Stmt *core,
++      std::string *reason) const {
++    auto substitute = [&](const PrimExpr &expr) {
++      return bindings->empty() ? expr : tir::Substitute(expr, *bindings);
++    };
++    auto reject = [&](const std::string &what) {
++      *reason = "C2: " + what;
++      return false;
++    };
++    auto reads_memory = [](const PrimExpr &expr) {
++      bool found = false;
++      tir::PostOrderVisit(expr, [&](const ObjectRef &node) {
++        found = found || node.as<tir::BufferLoadNode>() != nullptr;
++      });
++      return found;
++    };
++    tir::Stmt current = phase;
++    while (true) {
++      if (const auto *seq = current.as<tir::SeqStmtNode>()) {
++        if (seq->seq.size() != 1) {
++          break;
++        }
++        layers->push_back({ThreadPartitionShellLayer::Kind::kSeq, current});
++        current = seq->seq[0];
++        continue;
++      }
++      if (const auto *attr = current.as<tir::AttrStmtNode>()) {
++        if (attr->attr_key == tir::attr::tilelang_assume) {
++          if (ExprUsesVar(attr->value, thread_var) ||
++              reads_memory(attr->value)) {
++            return reject("a tl.assume attribute on the launch body depends "
++                          "on the thread index or on memory");
++          }
++          layers->push_back({ThreadPartitionShellLayer::Kind::kAttr, current});
++          current = attr->body;
++          continue;
++        }
++        if (attr->attr_key != tir::attr::thread_extent ||
++            attr->node.as<tir::IterVarNode>() == nullptr ||
++            attr->node.as<tir::IterVarNode>()->var.same_as(thread_var) ||
++            !IsThreadLaunchIterVar(attr->node.as<tir::IterVarNode>()) ||
++            GetOptionalStaticInt(attr->value).value_or(0) != 1) {
++          break;
++        }
++        layers->push_back({ThreadPartitionShellLayer::Kind::kAttr, current});
++        current = attr->body;
++        continue;
++      }
++      if (const auto *let = current.as<tir::LetStmtNode>()) {
++        // 只接受与线程无关、不读内存的标量绑定（它留在包装里，每个区间发射时各求值一次）
++        if (ExprUsesVar(let->value, thread_var) || reads_memory(let->value) ||
++            let->var.dtype().is_handle()) {
++          return reject(
++              "a let binding on the launch body reads memory or depends on "
++              "the thread index");
++        }
++        layers->push_back({ThreadPartitionShellLayer::Kind::kLet, current});
++        bindings->Set(let->var, substitute(let->value));
++        current = let->body;
++        continue;
++      }
++      if (const auto *realize = current.as<tir::BlockRealizeNode>()) {
++        const auto *block = realize->block.as<tir::BlockNode>();
++        if (block == nullptr || block->init.defined() ||
++            !block->match_buffers.empty()) {
++          break;
++        }
++        if (!tir::is_one(realize->predicate)) {
++          const PrimExpr predicate = substitute(realize->predicate);
++          if (ExprUsesVar(predicate, thread_var) || reads_memory(predicate)) {
++            return reject("the launch block's predicate depends on the thread "
++                          "index or on memory");
++          }
++        }
++        if (realize->iter_values.size() != block->iter_vars.size()) {
++          return reject("the launch block's iter_values do not match");
++        }
++        for (size_t i = 0; i < realize->iter_values.size(); ++i) {
++          const PrimExpr value = substitute(realize->iter_values[i]);
++          // 块的迭代变量要么就是线程变量，要么与线程无关
++          if (ExprUsesVar(value, thread_var) &&
++              value.as<tir::VarNode>() != thread_var.get()) {
++            return reject("a launch block iterator is computed from the "
++                          "thread index");
++          }
++          bindings->Set(block->iter_vars[i]->var, value);
++        }
++        layers->push_back({ThreadPartitionShellLayer::Kind::kRealize, current});
++        current = block->body;
++        continue;
++      }
++      break;
++    }
++    *core = current;
++    return true;
++  }
++
++  // 把一个线程区间的语句装回原来的包装里。共享 buffer 留在块的 alloc_buffers 里（它们在阶段之外已经绑定）；
++  // 局部 buffer 只留这个区间用到的，不为用不到的 buffer 分配和清零。
++  tir::Stmt RebuildThreadPartitionPhase(
++      const std::vector<ThreadPartitionShellLayer> &layers,
++      const ffi::Array<tir::Stmt> &pieces) const {
++    using Kind = ThreadPartitionShellLayer::Kind;
++    tir::Stmt core = pieces.size() == 1 ? pieces[0] : tir::SeqStmt(pieces);
++    for (auto layer = layers.rbegin(); layer != layers.rend(); ++layer) {
++      switch (layer->kind) {
++        // TVM 不允许只有一条语句的 SeqStmt，所以这一层只是分析时跳过的单项序列，重建时原样返回
++        case Kind::kSeq:
++          break;
++        case Kind::kAttr: {
++          const auto *attr = layer->node.as<tir::AttrStmtNode>();
++          core = tir::AttrStmt(attr->node, attr->attr_key, attr->value, core,
++                               attr->span);
++          break;
++        }
++        case Kind::kLet: {
++          const auto *let = layer->node.as<tir::LetStmtNode>();
++          core = tir::LetStmt(let->var, let->value, core, let->span);
++          break;
++        }
++        case Kind::kRealize: {
++          const auto *realize = layer->node.as<tir::BlockRealizeNode>();
++          const auto *block = realize->block.as<tir::BlockNode>();
++          ffi::Array<tir::Buffer> alloc_buffers;
++          for (const tir::Buffer &buffer : block->alloc_buffers) {
++            if (tl::IsSharedBuffer(buffer) ||
++                StmtUsesBuffer(core, buffer)) {
++              alloc_buffers.push_back(buffer);
++            }
++          }
++          tir::Block region_block(
++              block->iter_vars, block->reads, block->writes,
++              block->name_hint, core, block->init, alloc_buffers,
++              block->match_buffers, block->annotations, block->span);
++          core = tir::BlockRealize(realize->iter_values, realize->predicate,
++                                   region_block, realize->span);
++          break;
++        }
++      }
++    }
++    return core;
++  }
++
++  // 分析一个阶段能不能折叠（C1–C4）。不通过时 reason 里写的是哪条条件、哪个线程区间。
++  bool BuildThreadPartitionPlan(
++      const tir::Stmt &phase, const tir::Var &thread_var,
++      int64_t num_threads,
++      llvm::ArrayRef<ThreadLocalBlockAllocBinding> thread_local_bindings,
++      ThreadPartitionPlan *plan, std::string *reason) const {
++    ffi::Map<tir::Var, PrimExpr> bindings;
++    tir::Stmt core;
++    if (!PeelThreadPartitionShell(phase, thread_var, &plan->layers, &bindings,
++                                  &core, reason)) {
++      return false;
++    }
++    std::vector<tir::Stmt> items;
++    if (const auto *seq = core.as<tir::SeqStmtNode>()) {
++      items.assign(seq->seq.begin(), seq->seq.end());
++    } else {
++      items.push_back(core);
++    }
++    if (items.empty()) {
++      *reason = "the phase has no statements";
++      return false;
++    }
++    static constexpr size_t kNoPiece = static_cast<size_t>(-1);
++
++    struct Choice {
++      std::optional<ThreadThreshold> threshold;   // 有值：tx 阈值分支；没有：公共语句
++      size_t then_piece{0};
++      int64_t else_piece{-1};
++    };
++    auto add_piece = [&](const tir::Stmt &stmt, const tir::Stmt &analyzed) {
++      plan->pieces.push_back({stmt, analyzed});
++      return plan->pieces.size() - 1;
++    };
++    std::vector<Choice> choices;
++    std::vector<int64_t> cuts{0, num_threads};
++    for (const tir::Stmt &item : items) {
++      const tir::Stmt analyzed = bindings.empty()
++                                      ? item
++                                      : tir::Substitute(item, bindings);
++      Choice choice;
++      const auto *if_node = analyzed.as<tir::IfThenElseNode>();
++      if (if_node != nullptr) {
++        choice.threshold = MatchThreadThreshold(if_node->condition, thread_var);
++      }
++      if (choice.threshold.has_value()) {
++        const auto *original = item.as<tir::IfThenElseNode>();
++        if (!IsThreadPartitionNoOp(if_node->then_case)) {
++          choice.then_piece = add_piece(original->then_case,
++                                        if_node->then_case);
++        } else {
++          choice.then_piece = kNoPiece;
++        }
++        if (original->else_case.defined() &&
++            !IsThreadPartitionNoOp(if_node->else_case.value())) {
++          choice.else_piece = static_cast<int64_t>(add_piece(
++              original->else_case.value(), if_node->else_case.value()));
++        }
++        cuts.push_back(std::min<int64_t>(
++            std::max<int64_t>(choice.threshold->cut, 0), num_threads));
++      } else if (IsThreadPartitionNoOp(analyzed)) {
++        continue;               // 占位的空操作不是语句
++      } else {
++        // 公共语句（包括条件不是 tx 阈值的分支，它要在 C2 里因为用到 tx 被拒绝）
++        choice.then_piece = add_piece(item, analyzed);
++      }
++      choices.push_back(choice);
++    }
++
++    // C2：每条语句与线程无关，也没有隐式的线程语义
++    for (const ThreadPartitionPiece &piece : plan->pieces) {
++      const std::string where = DescribeThreadPartitionStatement(piece.stmt);
++      if (StmtUsesVar(piece.analyzed, thread_var)) {
++        *reason = "C2: the statements of a branch or a common statement use "
++                  "the thread index: " +
++                  where;
++        return false;
++      }
++      if (StmtContainsImplicitThreadSensitiveOp(piece.stmt) ||
++          StmtContainsCooperativeThreadIntrinsic(piece.stmt) ||
++          StmtContainsPhaseBoundarySyncDeep(piece.stmt) ||
++          StmtContainsLoopBreakDeep(piece.stmt)) {
++        *reason = "C2: implicit thread semantics (cooperative intrinsic, "
++                  "thread sync, thread return, non-unit thread extent, loop "
++                  "break) in: " +
++                  where;
++        return false;
++      }
++    }
++    // C3：阶段不使用线程私有的存储
++    for (const ThreadLocalBlockAllocBinding &binding : thread_local_bindings) {
++      for (const ThreadPartitionPiece &piece : plan->pieces) {
++        if (StmtUsesBuffer(piece.stmt, binding.buffer)) {
++          *reason = "C3: the phase uses thread-private storage '" +
++                    std::string(binding.buffer->name) + "'";
++          return false;
++        }
++      }
++    }
++
++    // C1：阈值把 [0, T) 切成连续的区间
++    std::sort(cuts.begin(), cuts.end());
++    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
++    for (size_t i = 0; i + 1 < cuts.size(); ++i) {
++      ThreadPartitionRegion region;
++      region.lower = cuts[i];
++      region.upper = cuts[i + 1];
++      for (const Choice &choice : choices) {
++        if (!choice.threshold.has_value()) {
++          region.pieces.push_back(choice.then_piece);
++        } else if (ThreadThresholdHoldsOnRegion(choice.threshold.value(),
++                                                region.lower, region.upper)) {
++          if (choice.then_piece != kNoPiece) {
++            region.pieces.push_back(choice.then_piece);
++          }
++        } else if (choice.else_piece >= 0) {
++          region.pieces.push_back(static_cast<size_t>(choice.else_piece));
++        }
++      }
++      plan->regions.push_back(region);
++    }
++
++    // C4：每个区间里的语句序列重复执行等价于执行一次
++    for (const ThreadPartitionRegion &region : plan->regions) {
++      if (region.pieces.empty()) {
++        continue;
++      }
++      ffi::Array<tir::Stmt> sequence;
++      for (size_t index : region.pieces) {
++        sequence.push_back(plan->pieces[index].analyzed);
++      }
++      const tir::Stmt statements =
++          sequence.size() == 1 ? sequence[0] : tir::SeqStmt(sequence);
++      ReplayEquivalenceAnalyzer analyzer(this, statements);
++      std::string detail;
++      if (!analyzer.Check(statements, &detail)) {
++        *reason = "C4: threads [" + std::to_string(region.lower) + ", " +
++                  std::to_string(region.upper) + "): " + detail;
++        return false;
++      }
++    }
++    return true;
++  }
++
++  static std::string DescribeThreadPartitionStatement(const tir::Stmt &stmt) {
++    if (const auto *if_node = stmt.as<tir::IfThenElseNode>()) {
++      return "IfThenElse";
++    }
++    if (const auto *loop = stmt.as<tir::ForNode>()) {
++      const std::optional<int64_t> extent =
++          ThreadPartitionStaticInt(loop->extent);
++      return "For(kind " + std::to_string(static_cast<int>(loop->kind)) +
++             ", extent " +
++             (extent.has_value() ? std::to_string(extent.value()) : "dynamic") +
++             ")";
++    }
++    if (const auto *evaluate = stmt.as<tir::EvaluateNode>()) {
++      if (const auto *call = evaluate->value.as<tir::CallNode>()) {
++        return "Evaluate(" +
++               std::string(ThreadPartitionCallName(call).str()) + ")";
++      }
++    }
++    return ThreadPartitionTypeName(stmt.get());
++  }
++
++  // 能折叠就按线程区间各发射一次并返回 true；不能折叠返回 false，调用方沿用线程循环。
++  template <typename PhaseEmitter>
++  bool TryEmitFoldedThreadPartition(
++      const tir::Stmt &phase, const tir::IterVarNode *iter_var,
++      const PrimExpr &extent,
++      llvm::ArrayRef<ThreadLocalBlockAllocBinding> thread_local_bindings,
++      PhaseEmitter &&phase_emitter) {
++    // C1：线程数是静态正数
++    const std::optional<int64_t> static_extent =
++        iter_var != nullptr ? GetOptionalStaticInt(extent) : std::nullopt;
++    if (!static_extent.has_value() || static_extent.value() <= 0) {
++      return false;
++    }
++    const tir::Var thread_var = iter_var->var;
++    ThreadPartitionPlan plan;
++    std::string reason;
++    if (!BuildThreadPartitionPlan(phase, thread_var, static_extent.value(),
++                                  thread_local_bindings, &plan, &reason)) {
++      LogThreadPartition("keep the serial thread loop of " +
++                         std::to_string(static_extent.value()) +
++                         " iterations: " + reason);
++      return false;
++    }
++    // 阶段里的共享 block buffer：还没有绑定的先建立绑定，发射完恢复（同
++    // EmitSingleExecutionThreadLaunch）。单阶段的启动在共享 buffer 绑定之前就会走到这里。
++    std::vector<tir::Buffer> phase_shared_buffers;
++    CollectSharedBlockAllocBuffers(phase, &phase_shared_buffers);
++    std::vector<tir::Buffer> unbound_shared_buffers;
++    for (const tir::Buffer &buffer : phase_shared_buffers) {
++      if (!BufferIsBound(buffer)) {
++        unbound_shared_buffers.push_back(buffer);
++      }
++    }
++    ScopedBufferBindings saved_shared_bindings;
++    if (!unbound_shared_buffers.empty()) {
++      BindSharedBlockAllocBuffersForThreadLaunch(
++          unbound_shared_buffers, iter_var, &saved_shared_bindings);
++    }
++    std::string folded;
++    for (const ThreadPartitionRegion &region : plan.regions) {
++      if (region.pieces.empty()) {
++        continue;
++      }
++      ffi::Array<tir::Stmt> sequence;
++      for (size_t index : region.pieces) {
++        sequence.push_back(plan.pieces[index].stmt);
++      }
++      const tir::Stmt rebuilt =
++          RebuildThreadPartitionPhase(plan.layers, sequence);
++      // 代表线程是区间的下界，不是固定的 0
++      mlir::Value thread_value =
++          ConstantIntLike(region.lower, LowerScalarType(thread_var.dtype()));
++      EmitWithBoundThreadLaunchValue(
++          iter_var, extent, thread_value, thread_local_bindings,
++          /*body_uses_iter_var=*/false,
++          [&]() { phase_emitter(rebuilt, thread_value); });
++      folded += " [" + std::to_string(region.lower) + "," +
++                std::to_string(region.upper) + ") x" +
++                std::to_string(sequence.size());
++    }
++    RestoreScopedBufferBindings(&saved_shared_bindings);
++    LogThreadPartition("folded the serial thread loop of " +
++                       std::to_string(static_extent.value()) +
++                       " iterations:" + folded);
++    return true;
++  }
++
++  // 单阶段的线程启动在嵌套切分之前走这里，这时还没有为 local.var 分配建立线程私有的存储（那种存储是访问块时
++  // 按线程下标建立的）：body 里有 local.var 分配时保守不折叠。
++  template <typename PhaseEmitter>
++  bool TryEmitFoldedThreadLaunch(
++      const tir::Stmt &body, const tir::IterVarNode *iter_var,
++      const PrimExpr &extent, PhaseEmitter &&phase_emitter) {
++    std::vector<tir::Buffer> local_var_buffers;
++    CollectLocalVarBlockAllocBuffers(body, &local_var_buffers);
++    if (!local_var_buffers.empty()) {
++      return false;
++    }
++    return TryEmitFoldedThreadPartition(body, iter_var, extent, {},
++                                        phase_emitter);
++  }
++
++  template <typename PhaseEmitter>
++  void EmitPerThreadLaunchPhase(
++      const tir::Stmt &phase, const tir::IterVarNode *iter_var,
++      const PrimExpr &extent,
++      llvm::ArrayRef<ThreadLocalBlockAllocBinding> thread_local_bindings,
++      PhaseEmitter &&phase_emitter) {
++    // A barrier can split a thread-invariant CTA body into multiple phases.
++    // Replaying each such phase once per logical thread duplicates any
++    // T.Parallel work that already covers the complete phase (for example the
++    // shared-memory FFT butterfly stages). Keep the CTA-scoped shared bindings
++    // alive, bind thread-private storage to lane zero, and emit the phase once.
++    // A phase that initializes or consumes storage carried into another phase
++    // must run for every lane, even if its expressions omit threadIdx.
++    // Otherwise only lane zero's fragment/local backing is initialized.
++    bool uses_cross_phase_local =
++        std::any_of(thread_local_bindings.begin(), thread_local_bindings.end(),
++                    [&](const ThreadLocalBlockAllocBinding &binding) {
++                      return StmtUsesBuffer(phase, binding.buffer);
++                    });
++    if (!uses_cross_phase_local &&
++        ShouldCollapseThreadInvariantLaunchBody(phase, iter_var->var) &&
++        StmtContainsParallelLoopDeep(phase) &&
++        !StmtContainsLoopBreakDeep(phase)) {
++      mlir::Value zero_thread =
++          ConstantIntLike(0, LowerScalarType(iter_var->var.dtype()));
++      EmitWithBoundThreadLaunchValue(
++          iter_var, extent, zero_thread, thread_local_bindings,
++          /*body_uses_iter_var=*/false,
++          [&]() { phase_emitter(phase, zero_thread); });
++      return;
++    }
++    // 同一个线程区间里的线程执行相同的代码：能证明重复执行等价时，每个区间只发射一次（C1–C5）。
++    if (TryEmitFoldedThreadPartition(phase, iter_var, extent,
++                                     thread_local_bindings, phase_emitter)) {
++      return;
++    }
++    // Preserve the values seen by a collective before subsequent lane stores.
++    // Loops with collectives manage their own per-iteration values.
++    auto saved_shuffle_snapshots =
++        std::move(serialized_warp_shuffle_snapshots_);
++    serialized_warp_shuffle_snapshots_.clear();
++    auto shuffle_snapshots = CreateSerializedWarpShuffleSnapshots(
++        phase, thread_local_bindings, /*exclude_loop_operands=*/true);
++    ActivateSerializedWarpShuffleSnapshots(shuffle_snapshots);
++    EmitThreadLaunchBodyWithBindings(
++        phase, iter_var, extent, thread_local_bindings,
++        [&](mlir::Value induction_var) { phase_emitter(phase, induction_var); },
++        StmtUsesVar(phase, iter_var->var), &phase);
++    serialized_warp_shuffle_snapshots_ = std::move(saved_shuffle_snapshots);
++  }
++
++  bool CanSplitThreadInvariantSerialLoopAtSharedSync(
++      const tir::ForNode *loop, const tir::IterVarNode *thread_iter_var,
++      std::vector<tir::Stmt> *body_phases,
++      std::vector<tir::Buffer> *cross_phase_local_buffers_out = nullptr) {
++    ICHECK(loop != nullptr);
++    if (!IsSupportedGeneralLoopKind(loop->kind) ||
++        loop->kind == tir::ForKind::kParallel ||
++        loop->kind == tir::ForKind::kVectorized) {
++      return false;
++    }
++    if (ExprUsesVar(loop->min, thread_iter_var->var) ||
++        ExprUsesVar(loop->extent, thread_iter_var->var) ||
++        (loop->step.defined() &&
++         ExprUsesVar(loop->step.value(), thread_iter_var->var))) {
++      return false;
++    }
++    bool local_bound = false;
++    auto inspect_bound = [&](const PrimExpr &expr) {
++      tir::PostOrderVisit(
++          ResolveBoundPrimExpr(expr), [&](const ObjectRef &node) {
++            if (const auto *load = node.as<tir::BufferLoadNode>()) {
++              local_bound |=
++                  llvm::StringRef(load->buffer.scope()).starts_with("local");
++            }
++          });
++    };
++    inspect_bound(loop->min);
++    inspect_bound(loop->extent);
++    if (loop->step.defined()) {
++      inspect_bound(loop->step.value());
++    }
++    if (local_bound) {
++      return false;
++    }
++
++    std::vector<tir::Buffer> cross_phase_local_buffers;
+     std::string unsupported_reason;
+     if (!SplitAtSharedStorageSync(loop->body, body_phases, &unsupported_reason,
+                                   &cross_phase_local_buffers,
+@@ -12269,6 +14414,11 @@ private:
+         VisitStmt(phase);
+         continue;
+       }
++      // 先试分区折叠：成立时整个阶段每个线程区间只发射一次，不需要下面为嵌套的串行循环再建线程私有的存储
++      if (TryEmitFoldedThreadPartition(phase, iter_var, extent,
++                                       thread_local_bindings, phase_emitter)) {
++        continue;
++      }
+       if (TryEmitThreadLaunchNestedSerialLoopPhases(
+               phase, iter_var, extent, phase_emitter, thread_local_bindings)) {
+         continue;
+@@ -12321,6 +14471,14 @@ private:
+                 });
+             return;
+           }
++          // 嵌套切分之前先试分区折叠
++          if (TryEmitFoldedThreadLaunch(
++                  op->body, iter_var, op->extent,
++                  [&](const tir::Stmt &phase, mlir::Value induction_var) {
++                    LowerLoopBodyStmt(op, phase, induction_var);
++                  })) {
++            return;
++          }
+           if (TryEmitThreadLaunchNestedSerialLoopPhases(
+                   op->body, iter_var, op->extent,
+                   [&](const tir::Stmt &stmt, mlir::Value induction_var) {
+@@ -12749,6 +14907,14 @@ private:
+                 [&](const tir::Stmt &phase, mlir::Value) { VisitStmt(phase); });
+             return;
+           }
++          // 嵌套切分之前先试分区折叠
++          if (TryEmitFoldedThreadLaunch(
++                  op->body, iter_var, op->value,
++                  [&](const tir::Stmt &phase, mlir::Value) {
++                    VisitStmt(phase);
++                  })) {
++            return;
++          }
+           if (TryEmitThreadLaunchNestedSerialLoopPhases(
+                   op->body, iter_var, op->value,
+                   [&](const tir::Stmt &stmt, mlir::Value) {
+@@ -13558,7 +15724,7 @@ private:
+   // 见过的 match_buffer 关系（目标 buffer -> 源 buffer），BuffersMayAlias() 用它判断两个 Buffer 对象是否同源。
+   // 只增不删：离开作用域之后关系仍然留着，所以判断是偏保守的（可能把已经不重叠的两个 buffer 当作可能重叠，
+   // 结果是回退到循环路径）。
+-  std::unordered_map<const tir::BufferNode *, const tir::BufferNode *>
++  std::unordered_map<const tir::BufferNode *, tir::Buffer>
+       match_buffer_source_;
+   std::unordered_map<const Object *, std::vector<DeferredLoopBindings>>
+       deferred_loop_bindings_;
+diff --git a/testing/python/riscv/codegen_ops/test_thread_partition_ops.py b/testing/python/riscv/codegen_ops/test_thread_partition_ops.py
+new file mode 100644
+index 00000000..785462f5
+--- /dev/null
++++ b/testing/python/riscv/codegen_ops/test_thread_partition_ops.py
+@@ -0,0 +1,777 @@
++"""Thread-partition codegen on the riscv target (TL-003, 2026-12-24).
++
++非单位的线程启动在 RISC-V 上按线程逐个串行执行。这里核对两件事：
++
++1. 共享内存的读写依赖（ISSUE-TL-08）：T.copy / T.fill / T.reduce 对共享内存的读写要被识别，生产者的线程循环排在
++   消费者之前；if/else 的两臂各自切成阶段之后，按两臂之间的依赖对齐。
++2. 线程分区折叠（ISSUE-TL-07）：分支条件只是线程号与常数的比较、分支体与线程号无关、重复执行等价于执行一次时，
++   每个线程区间只发射一次（没有线程循环）；证明不了的必须保留线程循环。
++
++线程循环的个数不是数字面：上界先 arith.constant N : i32、再 index_cast 成 index、经一个 SSA 值传给 scf.for，
++这里沿着定义链解出上界，迭代次数等于线程数的才算。
++"""
++from __future__ import annotations
++
++import re
++
++import pytest
++
++from harness import T, assert_contains_all, lower_tilelang_prim_to_mlir
++from tilelang import tvm
++
++# 这个环境里的 TVM 由 tilelang 带入（from tilelang import tvm），要在导入 harness 之后再取
++tvmtir = tvm.tir
++tvm_tir = tvm.script.tir
++
++CONSTANT = re.compile(r"(%[\w.$-]+) = arith\.constant (-?\d+) : i32")
++CAST = re.compile(r"(%[\w.$-]+) = arith\.index_cast (%[\w.$-]+) : i32 to index")
++LOOP = re.compile(r"scf\.for %[\w.$-]+ = (%[\w.$-]+) to (%[\w.$-]+) step")
++
++
++def _constant_before(source: str, position: int, name: str, depth: int = 0) -> int | None:
++    """name 在 position 之前最近的一次定义是不是常数（沿 index_cast 追溯）。"""
++    if depth > 8:
++        return None
++    for pattern in (CONSTANT, CAST):
++        matches = [match for match in pattern.finditer(source) if match.start() < position and match.group(1) == name]
++        if not matches:
++            continue
++        found = matches[-1]
++        return int(found.group(2)) if pattern is CONSTANT else _constant_before(source, found.start(), found.group(2), depth + 1)
++    return None
++
++
++def _thread_loops(source: str, threads: int) -> list[int]:
++    """上界解出来等于 threads 的 scf.for 在文本中的位置（按出现顺序）。"""
++    return [match.start() for match in LOOP.finditer(source) if _constant_before(source, match.start(), match.group(2)) == threads]
++
++
++def _text_after(source: str, position: int) -> str:
++    """position 处开始的那个 scf.for 的循环体（按花括号配对截取）。"""
++    start = source.index("{", position)
++    depth = 0
++    for index in range(start, len(source)):
++        depth += source[index] == "{"
++        depth -= source[index] == "}"
++        if depth == 0:
++            return source[start:index]
++    raise AssertionError("scf.for 的花括号没有配对")
++
++
++# ---------------------------------------------------------------- 线程分区折叠：正例
++
++def _partition_two_statements():
++    @T.prim_func
++    def partition_two_statements(x: T.Tensor((4,), "float32"), y_a: T.Tensor((4,), "float32"), y_b: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=64):
++            tx = T.get_thread_binding()
++            sh_a = T.alloc_shared((4,), "float32")
++            loc = T.alloc_fragment((4,), "float32")
++            if tx < 16:
++                T.copy(x, loc, disable_tma=True)
++                T.copy(loc, sh_a, disable_tma=True)
++            if tx < 16:
++                for j in T.Parallel(4):
++                    y_a[j] = sh_a[j] * T.float32(2.0)
++            else:
++                for j in T.Parallel(4):
++                    y_b[j] = sh_a[j] + T.float32(5.0)
++
++    return partition_two_statements
++
++
++def test_partition_two_statements_each_arm_runs_once():
++    source = lower_tilelang_prim_to_mlir(_partition_two_statements(), "partition_two_statements", "thread/partition_two_statements")
++
++    assert _thread_loops(source, 64) == []
++    assert source.count("linalg.generic") == 2          # y_a 和 y_b 各一个
++    assert "outs(%arg1 :" in source and "outs(%arg2 :" in source
++    assert "scf.if" not in source                         # 线程号的比较在发射时已经定下来
++
++
++def test_partition_reversed_inside_one_if_else():
++    @T.prim_func
++    def partition_reversed(x: T.Tensor((4,), "float32"), y_a: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=128):
++            tx = T.get_thread_binding()
++            sh_a = T.alloc_shared((4,), "float32")
++            if tx >= 64:
++                for j in T.Parallel(4):
++                    y_a[j] = sh_a[j] + T.float32(1.0)
++            else:
++                for j in T.Parallel(4):
++                    sh_a[j] = x[j] * T.float32(2.0)
++
++    source = lower_tilelang_prim_to_mlir(partition_reversed, "partition_reversed", "thread/partition_reversed")
++
++    assert _thread_loops(source, 128) == []
++    # 生产者（读 x 的那个 generic）在消费者之前
++    assert source.index("ins(%arg0 :") < source.index("outs(%arg1 :")
++
++
++def test_partition_without_else_then_common_statement():
++    @T.prim_func
++    def partition_common(x: T.Tensor((4,), "float32"), y_a: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            sh_a = T.alloc_shared((4,), "float32")
++            loc = T.alloc_fragment((4,), "float32")
++            if tx < 32:
++                T.copy(x, loc, disable_tma=True)
++                T.copy(loc, sh_a, disable_tma=True)
++            for j in T.Parallel(4):
++                y_a[j] = sh_a[j] + T.float32(1.0)
++
++    source = lower_tilelang_prim_to_mlir(partition_common, "partition_common", "thread/partition_common")
++
++    assert _thread_loops(source, 96) == []
++    assert source.count("memref.copy") == 2 and source.count("linalg.generic") == 1
++
++
++def test_shared_fill_and_reduce_producer_before_consumer():
++    @T.prim_func
++    def shared_fill_reduce(x: T.Tensor((8,), "float32"), y_a: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=64):
++            tx = T.get_thread_binding()
++            sh_sum = T.alloc_shared((1,), "float32")
++            sh_tmp = T.alloc_shared((8,), "float32")
++            if tx >= 32:
++                for j in T.Parallel(8):
++                    sh_tmp[j] = x[j] * T.float32(2.0)
++                T.fill(sh_sum, T.float32(0.0))
++                T.reduce(sh_tmp, sh_sum, "sum", 0, clear=True)
++            else:
++                for j in T.Parallel(4):
++                    y_a[j] = sh_sum[0] + T.float32(j)
++
++    source = lower_tilelang_prim_to_mlir(shared_fill_reduce, "shared_fill_reduce", "thread/shared_fill_reduce")
++
++    assert _thread_loops(source, 64) == []
++    # 生产者一臂因为共享内存的先写后读被切成两个阶段；消费者一臂必须排在两个阶段之后，不能按序号配到第一个阶段。
++    consumer = re.search(r"memref\.store %[.\w]+, %arg1\[", source).start()
++    assert source.index("ins(%arg0 :") < consumer            # 写 sh_tmp
++    assert source.rindex("memref.copy") < consumer            # 归约结果写回 sh_sum
++    assert "arith.addf" in source[:source.rindex("memref.copy")] and source.rindex("memref.copy") - source.rindex("ins(%arg0 :") > 0
++
++
++def test_shared_raw_then_war_order():
++    @T.prim_func
++    def shared_raw_then_war(x: T.Tensor((4,), "float32"), z: T.Tensor((4,), "float32"),
++                            y_a: T.Tensor((4,), "float32"), y_b: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            sh_a = T.alloc_shared((4,), "float32")
++            loc = T.alloc_fragment((4,), "float32")
++            if tx < 32:
++                for j in T.Parallel(4):
++                    sh_a[j] = x[j] * T.float32(2.0)
++            if tx >= 32:
++                for j in T.Parallel(4):
++                    y_a[j] = sh_a[j] + T.float32(1.0)
++            if tx < 32:
++                T.copy(z, loc, disable_tma=True)
++                T.copy(loc, sh_a, disable_tma=True)
++            if tx >= 32:
++                for j in T.Parallel(4):
++                    y_b[j] = sh_a[j] - T.float32(1.0)
++
++    source = lower_tilelang_prim_to_mlir(shared_raw_then_war, "shared_raw_then_war", "thread/shared_raw_then_war")
++
++    assert _thread_loops(source, 96) == []
++    first_output, second_output = source.index("outs(%arg2 :"), source.index("outs(%arg3 :")
++    copies = [match.start() for match in re.finditer(r"memref\.copy", source)]
++    assert len(copies) == 2
++    assert first_output < copies[0] < copies[1] < second_output     # y_a 在 sh_a 被覆盖之前，y_b 在之后
++
++
++# ---------------------------------------------------------------- 共享内存依赖：生产者先于消费者
++
++@pytest.mark.parametrize("producer", ["store", "copy"])
++def test_shared_producer_loop_precedes_consumer_loop(producer):
++    @T.prim_func
++    def shared_hand_off(x: T.Tensor((4,), "float32"), y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=8):
++            tx = T.get_thread_binding()
++            sh_a = T.alloc_shared((4,), "float32")
++            loc = T.alloc_fragment((4,), "float32")
++            if tx < 4:
++                if producer == "store":
++                    for j in T.Parallel(4):
++                        sh_a[j] = x[j] * T.float32(2.0)
++                else:
++                    T.copy(x, loc, disable_tma=True)
++                    T.copy(loc, sh_a, disable_tma=True)
++            if tx >= 4:
++                y[tx - 4] = sh_a[tx - 4] + T.float32(1.0)       # 依赖线程号：不折叠，保留两个线程循环
++
++    source = lower_tilelang_prim_to_mlir(shared_hand_off, f"shared_hand_off_{producer}", f"thread/shared_hand_off_{producer}")
++
++    loops = _thread_loops(source, 8)
++    assert len(loops) == 1                              # 生产者一臂与线程号无关，已经折叠成一次执行
++    body = _text_after(source, loops[0])
++    if producer == "copy":
++        assert source.rindex("memref.copy") < loops[0] and "memref.copy" not in body
++    else:
++        assert source.rindex("arith.mulf") < loops[0] and "arith.mulf" not in body
++    assert re.search(r"memref\.store %[.\w]+, %arg1\[", body)        # 消费者的线程循环在生产者之后，只有它写 y
++
++
++def test_copy_into_shared_is_a_write_not_a_read():
++    """T.copy 写共享内存是写，不是读：之后对同一块共享内存的整块覆盖（不先读）不应该被当成“覆盖别人正在读的数据”
++    而多切出一个阶段。一共两个线程循环（生产者、消费者），不是三个。生产者一臂里放一条依赖线程号的语句，
++    这一臂才不会被折叠，多切出来的阶段才看得见。"""
++
++    @T.prim_func
++    def copy_then_rmw(x: T.Tensor((4,), "float32"), y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=8):
++            tx = T.get_thread_binding()
++            sh_a = T.alloc_shared((4,), "float32")
++            loc = T.alloc_fragment((4,), "float32")
++            if tx < 4:
++                T.copy(x, loc, disable_tma=True)
++                T.copy(loc, sh_a, disable_tma=True)
++                for j in T.Parallel(4):
++                    sh_a[j] = x[j] * T.float32(2.0)            # 整块覆盖 sh_a，不读它
++                sh_a[tx] = x[tx]                              # 依赖线程号：这一臂保留线程循环
++            if tx >= 4:
++                y[tx - 4] = sh_a[tx - 4] + T.float32(1.0)
++
++    source = lower_tilelang_prim_to_mlir(copy_then_rmw, "copy_then_rmw", "thread/copy_then_rmw")
++
++    loops = _thread_loops(source, 8)
++    assert len(loops) == 2
++    assert "memref.copy" in _text_after(source, loops[0]) and "memref.copy" not in _text_after(source, loops[1])
++
++
++def test_tx_dependent_reversed_producer_keeps_producer_first():
++    """检查点 A 的反例：生产者是高编号线程，两臂都依赖线程号。不能折叠，但生产者的循环必须在消费者的循环之前。"""
++
++    @T.prim_func
++    def reversed_producer(x: T.Tensor((64,), "float32"), y_a: T.Tensor((32,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            sh = T.alloc_shared((96,), "float32")
++            if tx >= 32:
++                sh[tx] = x[tx - 32]
++            if tx < 32:
++                y_a[tx] = sh[tx + 32] * T.float32(2.0)
++
++    source = lower_tilelang_prim_to_mlir(reversed_producer, "reversed_producer", "thread/reversed_producer")
++
++    loops = _thread_loops(source, 96)
++    assert len(loops) == 2
++    first, second = (_text_after(source, position) for position in loops)
++    assert re.search(r"memref\.store %[.\w]+, %alloca\[", first) and "memref.load %alloca[" not in first
++    assert "memref.load %alloca[" in second and re.search(r"memref\.store %[.\w]+, %arg1\[", second)
++
++
++# ---------------------------------------------------------------- 不能折叠的反例：保留线程循环
++
++def _negative_kernels() -> dict:
++    @T.prim_func
++    def uninitialized_accum(out: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            if tx < 32:
++                out[0] = out[0] + T.float32(1.0)
++
++    @T.prim_func
++    def tx_index(x: T.Tensor((4,), "float32"), out: T.Tensor((32,), "float32")):
++        with T.Kernel(1, threads=32):
++            tx = T.get_thread_binding()
++            if tx < 16:
++                out[tx] = x[0] + T.Cast("float32", tx)
++
++    @T.prim_func
++    def tx_control(x: T.Tensor((32,), "float32"), y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=32):
++            tx = T.get_thread_binding()
++            if tx < 32:
++                if x[tx] > T.float32(0.0):
++                    y[0] = y[0] + T.float32(1.0)
++
++    @T.prim_func
++    def partial_write_then_read(y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            tmp = T.alloc_fragment((4,), "float32")
++            if tx < 32:
++                tmp[0] = T.float32(0.0)
++                for j in T.serial(4):
++                    tmp[j] = tmp[j] + T.float32(1.0)
++                for _ in T.Parallel(1):
++                    y[0] = tmp[3]
++
++    @T.prim_func
++    def alias(y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            tmp = T.alloc_fragment((4,), "float32")
++            view = T.alloc_buffer((4,), "float32", scope="local.fragment", data=tmp.data)
++            if tx < 32:
++                for j in T.serial(4):
++                    view[j] = tmp[j] + T.float32(1.0)
++                for j in T.serial(4):
++                    y[j] = view[j]
++
++    @T.prim_func
++    def alternating(x: T.Tensor((4,), "float32"), y_a: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=64):
++            tx = T.get_thread_binding()
++            sh_a = T.alloc_shared((4,), "float32")
++            if tx % 2 == 0:
++                for j in T.serial(4):
++                    sh_a[j] = x[j] * T.float32(2.0)
++            else:
++                for j in T.serial(4):
++                    y_a[j] = sh_a[j] + T.float32(1.0)
++
++    @T.prim_func
++    def atomic_add(out: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            if tx < 32:
++                T.atomic_add(out[0], T.float32(1.0))
++
++    @T.prim_func
++    def cross_phase_local(x: T.Tensor((4,), "float32"), y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            sh = T.alloc_shared((4,), "float32")
++            acc = T.alloc_fragment((1,), "float32")
++            acc[0] = x[0] + T.float32(1.0)
++            if tx < 32:
++                for j in T.serial(4):
++                    sh[j] = x[j] * T.float32(2.0)
++            if tx >= 32:
++                for j in T.serial(4):
++                    y[j] = sh[j] + acc[0]
++
++    return {
++        "uninitialized_accum": (uninitialized_accum, 96),
++        "tx_index": (tx_index, 32),
++        "tx_control": (tx_control, 32),
++        "partial_write_then_read": (partial_write_then_read, 96),
++        "alias": (alias, 96),
++        "alternating": (alternating, 64),
++        "atomic_add": (atomic_add, 96),
++        "cross_phase_local": (cross_phase_local, 96),
++    }
++
++
++@pytest.mark.parametrize("name", sorted(_negative_kernels()))
++def test_unprovable_partitions_keep_the_thread_loop(name):
++    factory, threads = _negative_kernels()[name]
++    source = lower_tilelang_prim_to_mlir(factory, f"negative_{name}", f"thread/negative_{name}")
++
++    loops = _thread_loops(source, threads)
++    # cross_phase_local 另有一个线程私有存储的初始化循环
++    assert len(loops) == (3 if name == "cross_phase_local" else 1)
++
++
++def test_sync_inside_the_arm_is_not_folded():
++    @T.prim_func
++    def sync_inside_arm(out: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=96):
++            tx = T.get_thread_binding()
++            if tx < 32:
++                out[0] = out[0] + T.float32(1.0)
++                T.sync_threads()
++
++    source = lower_tilelang_prim_to_mlir(sync_inside_arm, "sync_inside_arm", "thread/sync_inside_arm")
++
++    assert len(_thread_loops(source, 96)) == 1          # 读-改-写的那一臂保留；只有同步语句的那一臂是空操作
++
++
++# ---------------------------------------------------------------- 循环出口的确定写入（TL-003 修订，2026-12-25）
++
++# 各次迭代的下标包围盒是“可能写入”，不是“确定写入”。只有能证明各次迭代恰好铺满一块连续区域，才算写过；
++# 否则读一个本遍没写过的位置，第二遍读到的是第一遍留下的值，与逐个线程执行不同。下面每个反例里 4 个有效线程各执行一遍。
++
++def _loop_init_kernels() -> dict:
++    """名字 -> (内核, 线程数, 是否应当折叠)。"""
++
++    @T.prim_func
++    def strided_holes(y: T.Tensor((5,), "int32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(3):
++                    y[2 * i] = 0
++                y[3] = y[3] + 1
++
++    @T.prim_func
++    def partial_init(y: T.Tensor((5,), "int32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(3):
++                    y[i] = 0
++                y[3] = y[3] + 1
++
++    @T.prim_func
++    def diagonal(y: T.Tensor((3, 3), "int32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(3):
++                    y[i, i] = 0
++                y[0, 1] = y[0, 1] + 1
++
++    @T.prim_func
++    def nested_strided_gap(y: T.Tensor((8,), "float32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(3):
++                    for j in T.serial(2):
++                        y[3 * i + j] = T.float32(0)
++                y[2] = y[2] + T.float32(1)
++
++    @T.prim_func
++    def outer_loop_not_yet_written(c: T.Tensor((4,), "float32"), scratch: T.Tensor((4,), "float32"), out: T.Tensor((3,), "float32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(3):
++                    for j in T.serial(2):
++                        scratch[i + j] = c[i + j]
++                    out[i] = scratch[3]
++
++    @T.prim_func
++    def conditional_init(x: T.Tensor((1,), "float32"), y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    if x[0] < T.float32(0):
++                        y[i] = T.float32(0)
++                y[3] = y[3] + T.float32(1)
++
++    @tvm_tir.prim_func
++    def zero_trip(y: tvm_tir.Buffer((5,), "float32")):
++        tvm_tir.launch_thread("blockIdx.x", 1)
++        tx = tvm_tir.launch_thread("threadIdx.x", 8)
++        tvm_tir.launch_thread("threadIdx.y", 1)
++        tvm_tir.launch_thread("threadIdx.z", 1)
++        with tvm_tir.block("tilelang_root"):
++            tvm_tir.reads()
++            tvm_tir.writes(y[0:5])
++            if tx < 4:
++                for i in tvm_tir.serial(0):
++                    y[i] = tvm_tir.float32(0)
++                y[3] = y[3] + tvm_tir.float32(1)
++
++    @tvm_tir.prim_func
++    def predicated_store(x: tvm_tir.Buffer((1,), "float32"), y: tvm_tir.Buffer((5,), "float32")):
++        tvm_tir.launch_thread("blockIdx.x", 1)
++        tx = tvm_tir.launch_thread("threadIdx.x", 8)
++        tvm_tir.launch_thread("threadIdx.y", 1)
++        tvm_tir.launch_thread("threadIdx.z", 1)
++        with tvm_tir.block("tilelang_root"):
++            tvm_tir.reads(x[0])
++            tvm_tir.writes(y[0:5])
++            if tx < 4:
++                for i in tvm_tir.serial(5):
++                    tvmtir.BufferStore(y, tvm_tir.float32(0), [i], x[0] < tvm_tir.float32(0))
++                y[3] = y[3] + tvm_tir.float32(1)
++
++    @tvm_tir.prim_func
++    def predicated_block(x: tvm_tir.Buffer((1,), "float32"), y: tvm_tir.Buffer((5,), "float32")):
++        tvm_tir.launch_thread("blockIdx.x", 1)
++        tx = tvm_tir.launch_thread("threadIdx.x", 8)
++        tvm_tir.launch_thread("threadIdx.y", 1)
++        tvm_tir.launch_thread("threadIdx.z", 1)
++        with tvm_tir.block("tilelang_root"):
++            tvm_tir.reads(x[0])
++            tvm_tir.writes(y[0:5])
++            if tx < 4:
++                for i in tvm_tir.serial(5):
++                    with tvm_tir.block("init"):
++                        vi = tvm_tir.axis.spatial(5, i)
++                        tvm_tir.where(x[0] < tvm_tir.float32(0))
++                        tvm_tir.reads()
++                        tvm_tir.writes(y[vi])
++                        y[vi] = tvm_tir.float32(0)
++                y[3] = y[3] + tvm_tir.float32(1)
++
++    @T.prim_func
++    def contiguous(y: T.Tensor((5,), "float32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(5):
++                    y[i] = T.float32(0)
++                y[3] = y[3] + T.float32(1)
++
++    @T.prim_func
++    def nested_contiguous(y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(2):
++                    for j in T.serial(2):
++                        y[2 * i + j] = T.float32(0)
++                y[3] = y[3] + T.float32(1)
++
++    @T.prim_func
++    def reverse_contiguous(y: T.Tensor((4,), "float32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[3 - i] = T.float32(0)
++                y[3] = y[3] + T.float32(1)
++
++    @T.prim_func
++    def init_before_loop(y: T.Tensor((5,), "float32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                y[0] = T.float32(0)
++                for i in T.serial(3):
++                    y[2 * i] = T.float32(0)
++                y[0] = y[0] + T.float32(1)
++
++    @T.prim_func
++    def two_dimensional(y: T.Tensor((2, 2), "float32")):
++        with T.Kernel(1, threads=8):
++            if T.get_thread_binding() < 4:
++                for j, k in T.Parallel(2, 2):
++                    y[j, k] = T.float32(0)
++                y[0, 1] = y[0, 1] + T.float32(1)
++
++    @tvm_tir.prim_func
++    def block_loop(y: tvm_tir.Buffer((5,), "float32")):
++        tvm_tir.launch_thread("blockIdx.x", 1)
++        tx = tvm_tir.launch_thread("threadIdx.x", 8)
++        tvm_tir.launch_thread("threadIdx.y", 1)
++        tvm_tir.launch_thread("threadIdx.z", 1)
++        with tvm_tir.block("tilelang_root"):
++            tvm_tir.reads()
++            tvm_tir.writes(y[0:5])
++            if tx < 4:
++                for i in tvm_tir.serial(5):
++                    with tvm_tir.block("init"):
++                        vi = tvm_tir.axis.spatial(5, i)
++                        tvm_tir.reads()
++                        tvm_tir.writes(y[vi])
++                        y[vi] = tvm_tir.float32(0)
++                y[3] = y[3] + tvm_tir.float32(1)
++
++    return {
++        "strided_holes": (strided_holes, False),              # y[2 * i]：只写 0、2、4
++        "partial_init": (partial_init, False),                # y[i]：没写 y[3]
++        "diagonal": (diagonal, False),                        # y[i, i]：只写对角线
++        "nested_strided_gap": (nested_strided_gap, False),    # y[3 * i + j]：间隔 3、长度 2，中间有空洞
++        "outer_loop_not_yet_written": (outer_loop_not_yet_written, False),   # 外层循环前面的迭代还没写到 scratch[3]
++        "conditional_init": (conditional_init, False),        # 写在条件里
++        "zero_trip": (zero_trip, False),                     # 循环一次也不执行
++        "predicated_store": (predicated_store, False),       # 带谓词的存储
++        "predicated_block": (predicated_block, False),       # 带谓词的块
++        "contiguous": (contiguous, True),                    # y[i]：整个 buffer 每遍都重写，重复执行等价
++        "nested_contiguous": (nested_contiguous, True),      # y[2 * i + j]：正好铺满
++        "reverse_contiguous": (reverse_contiguous, True),    # y[3 - i]：步长 -1，正好铺满
++        "init_before_loop": (init_before_loop, True),        # 循环之前的 y[0] = 0 仍然是确定写入
++        "two_dimensional": (two_dimensional, True),          # 每个维度一个循环变量
++        "block_loop": (block_loop, True),                    # 同 contiguous，循环体写在块里
++    }
++
++
++@pytest.mark.parametrize("name", sorted(_loop_init_kernels()))
++def test_loop_writes_count_only_when_contiguous(name):
++    factory, folds = _loop_init_kernels()[name]
++    source = lower_tilelang_prim_to_mlir(factory, f"loop_init_{name}", f"thread/loop_init_{name}")
++
++    loops = _thread_loops(source, 8)
++    if folds:
++        assert loops == []                                  # 每个元素每遍都重写：只执行一遍，结果相同
++    else:
++        assert len(loops) == 1                              # 证明不了：保留逐个线程执行的循环
++
++
++# ---------------------------------------------------------------- 经类型转换的下标（TL-003 第二次修订，2026-12-25）
++
++# Cast(T, c * v + r) 只有在转换保值时才等于 c * v + Cast(T, r)：Cast("uint8", i + 254) 在 i = 2 时得到 0，不是 i 的线性函数。
++# 现在要求证明下标里的整数运算在整个迭代域上都不回绕、类型转换都保值，证明不了就不沿用线性步长。
++# 带类型转换的下标和谓词，证明不了时也不用区间分析去判断“是否被覆盖”“是否恒真”。
++
++def _cast_index_kernels() -> dict:
++    """名字 -> (内核, 是否应当折叠)。"""
++
++    @T.prim_func
++    def wraparound(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[256])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[T.Cast("int32", T.Cast("uint8", i + 254))] = 0
++                y[256] = y[256] + 1
++
++    @tvm_tir.prim_func
++    def wraparound_script(y: tvm_tir.Buffer((260,), "int32")):
++        tvm_tir.launch_thread("blockIdx.x", 1)
++        tx = tvm_tir.launch_thread("threadIdx.x", 8)
++        tvm_tir.launch_thread("threadIdx.y", 1)
++        tvm_tir.launch_thread("threadIdx.z", 1)
++        with tvm_tir.block("tilelang_root"):
++            tvm_tir.reads(y[256])
++            tvm_tir.writes(y[0:260])
++            if tx < 4:
++                for i in tvm_tir.serial(4):
++                    y[tvm_tir.Cast("int32", tvm_tir.Cast("uint8", i + 254))] = 0
++                y[256] = y[256] + 1
++
++    @T.prim_func
++    def dense(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[256])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[i + 254] = 0
++                y[256] = y[256] + 1
++
++    @T.prim_func
++    def in_range(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[102])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[T.Cast("int32", T.Cast("int8", i + 100))] = 0
++                y[102] = y[102] + 1
++
++    @T.prim_func
++    def sign_change(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[256])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[T.Cast("int32", T.Cast("uint8", i - 1))] = 0
++                y[256] = y[256] + 1
++
++    @T.prim_func
++    def sign_narrow(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[256])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[T.Cast("int32", T.Cast("uint8", T.Cast("int8", i + 254)))] = 0
++                y[256] = y[256] + 1
++
++    @T.prim_func
++    def widen(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[256])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[T.Cast("int64", i + 254)] = 0
++                y[256] = y[256] + 1
++
++    @T.prim_func
++    def unknown_range(y: T.Tensor((16,), "int32"), t: T.Tensor((1,), "int32")):
++        with T.Kernel(2, threads=8) as bx:
++            T.reads(y[0:16])
++            T.writes(y[0:16], t[0])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[bx * 8 + i] = 0
++                t[0] = y[bx * 8 + 3] + 1
++
++    @T.prim_func
++    def roundtrip(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[3])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(4):
++                    y[T.Cast("int32", T.Cast("uint8", i))] = 0
++                y[3] = y[3] + 1
++
++    @T.prim_func
++    def cast_read(y: T.Tensor((260,), "int32"), t: T.Tensor((1,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[0:256])
++            T.writes(y[0:4], y[254:256], t[0])
++            if T.get_thread_binding() < 4:
++                t[0] = 0
++                for i in T.serial(4):
++                    for k in T.Parallel(2):
++                        y[254 + k] = 0
++                    t[0] = t[0] + y[T.Cast("int32", T.Cast("uint8", i + 254))]
++                    y[3 - i] = 5
++
++    @tvm_tir.prim_func
++    def cast_predicate(y: tvm_tir.Buffer((4,), "int32")):
++        tvm_tir.launch_thread("blockIdx.x", 1)
++        tx = tvm_tir.launch_thread("threadIdx.x", 8)
++        tvm_tir.launch_thread("threadIdx.y", 1)
++        tvm_tir.launch_thread("threadIdx.z", 1)
++        with tvm_tir.block("tilelang_root"):
++            tvm_tir.reads()
++            tvm_tir.writes(y[0:4])
++            if tx < 4:
++                for i in tvm_tir.serial(4):
++                    tvmtir.BufferStore(y, tvm_tir.int32(0), [i],
++                                      tvm_tir.Cast("int32", tvm_tir.Cast("uint8", i + 254)) >= tvm_tir.int32(254))
++                y[3] = y[3] + 1
++
++    @T.prim_func
++    def nested_in_range(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[104])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(2):
++                    for j in T.serial(4):
++                        y[T.Cast("int32", T.Cast("uint8", i * 4 + j + 100))] = 0
++                y[104] = y[104] + 1
++
++    @T.prim_func
++    def nested_wraparound(y: T.Tensor((260,), "int32")):
++        with T.Kernel(1, threads=8):
++            T.reads(y[6])
++            T.writes(y[0:260])
++            if T.get_thread_binding() < 4:
++                for i in T.serial(2):
++                    for j in T.serial(4):
++                        y[T.Cast("int32", T.Cast("uint8", i * 4 + j + 254))] = 0
++                y[6] = y[6] + 1
++
++    return {
++        "wraparound": (wraparound, False),              # 转换越界：uint8 把 256、257 回绕成 0、1
++        "wraparound_script": (wraparound_script, False),
++        "dense": (dense, True),                        # 无转换：y[254..258) 每遍都重写
++        "in_range": (in_range, True),                  # 范围内的压窄转换
++        "sign_change": (sign_change, False),          # -1 经 uint8 成 255
++        "sign_narrow": (sign_narrow, False),          # 经 int8 压窄后变号
++        "widen": (widen, True),                       # int32 -> int64
++        "unknown_range": (unknown_range, False),      # 证明不了 bx * 8 + i 不回绕
++        "roundtrip": (roundtrip, True),               # 范围内的往返转换
++        "cast_read": (cast_read, False),              # 带转换的读取不能当作已被覆盖
++        "cast_predicate": (cast_predicate, False),    # 带转换的谓词不能证明恒真
++        "nested_in_range": (nested_in_range, True),   # 嵌套循环，转换保值
++        "nested_wraparound": (nested_wraparound, False),   # 嵌套循环，转换回绕
++    }
++
++
++@pytest.mark.parametrize("name", sorted(_cast_index_kernels()))
++def test_cast_index_counts_only_when_value_preserving(name):
++    factory, folds = _cast_index_kernels()[name]
++    source = lower_tilelang_prim_to_mlir(factory, f"cast_index_{name}", f"thread/cast_index_{name}")
++
++    loops = _thread_loops(source, 8)
++    if folds:
++        assert loops == []                                  # 转换保值：每遍都重写，只执行一遍结果相同
++    else:
++        assert len(loops) == 1                              # 转换不保值或证明不了：保留逐个线程执行的循环
++
++
++# ---------------------------------------------------------------- 没有多线程启动的 kernel 不受影响
++
++def test_single_thread_kernel_has_no_thread_loop_and_keeps_structure():
++    @T.prim_func
++    def single_thread(A: T.Tensor((4, 4), "int32"), B: T.Tensor((4,), "int32"), C: T.Tensor((4, 4), "int32")):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j] = A[i, j] + B[j]
++
++    source = lower_tilelang_prim_to_mlir(single_thread, "partition_single_thread", "thread/partition_single_thread")
++
++    assert _thread_loops(source, 2) == []              # 没有 96 次的循环；范围是 1 的启动仍是 scf.for 0..1
++    assert_contains_all(source, ("func.func @partition_single_thread", "linalg.generic", "arith.addi"))
+-- 
+2.43.0
+

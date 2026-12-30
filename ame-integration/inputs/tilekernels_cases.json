@@ -1,0 +1,205 @@
+[
+  {
+    "op": "pre_split_mixes",
+    "name": "tilekernels-n512",
+    "tokens": 512,
+    "bucket": "tilekernels",
+    "scalars": {
+      "mhc_pre_eps": 0.01,
+      "mhc_post_mult_value": 2
+    },
+    "source": {
+      "workbook_sheet": "benchmark_mapping",
+      "workbook_row": 13,
+      "repository": "https://github.com/deepseek-ai/TileKernels",
+      "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+      "file": "tests/mhc/test_pre_split_mixes.py",
+      "test": "test_pre_split_mixes_fwd_benchmark",
+      "shape": {
+        "n0": 1,
+        "n1": 512,
+        "mhc_mult": 4
+      },
+      "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+    }
+  },
+  {
+    "op": "pre_split_mixes",
+    "name": "tilekernels-n8192",
+    "tokens": 8192,
+    "bucket": "tilekernels",
+    "scalars": {
+      "mhc_pre_eps": 0.01,
+      "mhc_post_mult_value": 2
+    },
+    "source": {
+      "workbook_sheet": "benchmark_mapping",
+      "workbook_row": 13,
+      "repository": "https://github.com/deepseek-ai/TileKernels",
+      "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+      "file": "tests/mhc/test_pre_split_mixes.py",
+      "test": "test_pre_split_mixes_fwd_benchmark",
+      "shape": {
+        "n0": 1,
+        "n1": 8192,
+        "mhc_mult": 4
+      },
+      "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+    }
+  },
+  {
+    "op": "pre_big_fuse",
+    "name": "tilekernels-n512-h4096",
+    "tokens": 512,
+    "bucket": "tilekernels",
+    "hidden": 4096,
+    "splits": 16,
+    "scalars": {
+      "rms_eps": 0.000001,
+      "mhc_pre_eps": 0.000001,
+      "mhc_sinkhorn_eps": 0.000001,
+      "mhc_post_mult_value": 1,
+      "sinkhorn_repeat": 10
+    },
+    "source": {
+      "workbook_sheet": "benchmark_mapping",
+      "workbook_row": 12,
+      "repository": "https://github.com/deepseek-ai/TileKernels",
+      "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+      "file": "tests/mhc/test_pre_big_fuse.py",
+      "test": "test_mhc_pre_big_fuse_fwd_benchmark",
+      "shape": {
+        "n0": 1,
+        "n1": 512,
+        "mhc_mult": 4,
+        "hidden_size": 4096,
+        "n_splits": 16
+      },
+      "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+    }
+  },
+  {
+    "op": "pre_big_fuse",
+    "name": "tilekernels-n512-h7168",
+    "tokens": 512,
+    "bucket": "tilekernels",
+    "hidden": 7168,
+    "splits": 16,
+    "scalars": {
+      "rms_eps": 0.000001,
+      "mhc_pre_eps": 0.000001,
+      "mhc_sinkhorn_eps": 0.000001,
+      "mhc_post_mult_value": 1,
+      "sinkhorn_repeat": 10
+    },
+    "source": {
+      "workbook_sheet": "benchmark_mapping",
+      "workbook_row": 12,
+      "repository": "https://github.com/deepseek-ai/TileKernels",
+      "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+      "file": "tests/mhc/test_pre_big_fuse.py",
+      "test": "test_mhc_pre_big_fuse_fwd_benchmark",
+      "shape": {
+        "n0": 1,
+        "n1": 512,
+        "mhc_mult": 4,
+        "hidden_size": 7168,
+        "n_splits": 16
+      },
+      "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+    }
+  },
+  {
+    "op": "pre_big_fuse",
+    "name": "tilekernels-n8192-h4096",
+    "tokens": 8192,
+    "bucket": "tilekernels",
+    "hidden": 4096,
+    "splits": 16,
+    "scalars": {
+      "rms_eps": 0.000001,
+      "mhc_pre_eps": 0.000001,
+      "mhc_sinkhorn_eps": 0.000001,
+      "mhc_post_mult_value": 1,
+      "sinkhorn_repeat": 10
+    },
+    "source": {
+      "workbook_sheet": "benchmark_mapping",
+      "workbook_row": 12,
+      "repository": "https://github.com/deepseek-ai/TileKernels",
+      "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+      "file": "tests/mhc/test_pre_big_fuse.py",
+      "test": "test_mhc_pre_big_fuse_fwd_benchmark",
+      "shape": {
+        "n0": 1,
+        "n1": 8192,
+        "mhc_mult": 4,
+        "hidden_size": 4096,
+        "n_splits": 16
+      },
+      "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+    }
+  },
+  {
+    "op": "pre_big_fuse",
+    "name": "tilekernels-n8192-h5120",
+    "tokens": 8192,
+    "bucket": "tilekernels",
+    "hidden": 5120,
+    "splits": 16,
+    "scalars": {
+      "rms_eps": 0.000001,
+      "mhc_pre_eps": 0.000001,
+      "mhc_sinkhorn_eps": 0.000001,
+      "mhc_post_mult_value": 1,
+      "sinkhorn_repeat": 10
+    },
+    "source": {
+      "workbook_sheet": "benchmark_mapping",
+      "workbook_row": 12,
+      "repository": "https://github.com/deepseek-ai/TileKernels",
+      "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+      "file": "tests/mhc/test_pre_big_fuse.py",
+      "test": "test_mhc_pre_big_fuse_fwd_benchmark",
+      "shape": {
+        "n0": 1,
+        "n1": 8192,
+        "mhc_mult": 4,
+        "hidden_size": 5120,
+        "n_splits": 16
+      },
+      "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+    }
+  },
+  {
+    "op": "pre_big_fuse",
+    "name": "tilekernels-n8192-h7168",
+    "tokens": 8192,
+    "bucket": "tilekernels",
+    "hidden": 7168,
+    "splits": 16,
+    "scalars": {
+      "rms_eps": 0.000001,
+      "mhc_pre_eps": 0.000001,
+      "mhc_sinkhorn_eps": 0.000001,
+      "mhc_post_mult_value": 1,
+      "sinkhorn_repeat": 10
+    },
+    "source": {
+      "workbook_sheet": "benchmark_mapping",
+      "workbook_row": 12,
+      "repository": "https://github.com/deepseek-ai/TileKernels",
+      "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+      "file": "tests/mhc/test_pre_big_fuse.py",
+      "test": "test_mhc_pre_big_fuse_fwd_benchmark",
+      "shape": {
+        "n0": 1,
+        "n1": 8192,
+        "mhc_mult": 4,
+        "hidden_size": 7168,
+        "n_splits": 16
+      },
+      "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+    }
+  }
+]

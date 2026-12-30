@@ -1,0 +1,206 @@
+{
+  "schema": 1,
+  "target": {
+    "spec": "Ztt v0.6",
+    "triple": "riscv64-unknown-elf",
+    "abi": "lp64d",
+    "code_model": "medium",
+    "features": "+m,+a,+f,+d,+c,+xame,+xame-gem5",
+    "spec_sha256": "2314c35cbcbad11c0a846f5a4bedf8e345d40081fade17b12add9e38f1b81612"
+  },
+  "tilelang": {
+    "url": "https://github.com/RuyiAI-Stack/tilelang-riscv.git",
+    "baseline": "23984e73683976e956a75339c8a0ee0881e18d0f",
+    "tl001": "752adf4e889505b6ab6fc3e5504a072589d8da41",
+    "tl002": "237be02e5216faba7ad1e067676846976509a734",
+    "tl003": "07397f10d96685fac3f2f7b1ae95e8472b155ce1",
+    "commit_identity": {
+      "name": "xinruwang0929",
+      "email": "269392951+xinruwang0929@users.noreply.github.com",
+      "note": "三个原始提交的作者与提交者相同，提交时间等于作者时间；bootstrap-upstream.py 用它和 --committer-date-is-author-date 重现出哈希完全相同的提交"
+    },
+    "baseline_tree": "9f2d0b0010f22c704906292290b925be9e39bbc7",
+    "tl001_tree": "bdbfb2346c5901b0fa6c61d587e8ec6bc713c396",
+    "tl002_tree": "209372a0acd9a9dffe06161e42a8649eae01634a",
+    "tl003_tree": "edb23546b169fe6d6e5847b4a01da63878d7f6f7",
+    "patches": {
+      "TL-001": {
+        "file": "patches/TL-001.patch",
+        "sha256": "53854e8741333aa53f16194956bc1bcf3262911046216fc1f122a7f717c81cc4",
+        "original_commit": "752adf4e889505b6ab6fc3e5504a072589d8da41"
+      },
+      "TL-002": {
+        "file": "patches/TL-002.patch",
+        "sha256": "227e48bd381e10b2381506569959a8044a63305b6d08f1f1703e33421fb9ca89",
+        "original_commit": "237be02e5216faba7ad1e067676846976509a734"
+      },
+      "TL-003": {
+        "file": "patches/TL-003.patch",
+        "sha256": "b28b4d45f83ae780c8305c87651baf45015b566d1769a4eec48a5d93fd8a49aa",
+        "original_commit": "07397f10d96685fac3f2f7b1ae95e8472b155ce1"
+      }
+    },
+    "submodules": {
+      "3rdparty/tvm": {
+        "url": "https://github.com/TileLang/tvm",
+        "commit": "882a774844993d103ae6e317ba3c7bbb5952b662",
+        "required": true,
+        "files": 4276,
+        "content_sha256": "197a20206917b1c8fc1587e36035577047e724f09f9bc5d8d5e0003e02030b24"
+      },
+      "3rdparty/TileKernels": {
+        "url": "https://github.com/deepseek-ai/TileKernels.git",
+        "commit": "36d9e45d38e204ebb87e6f6e833821eee0482fe5",
+        "required": true,
+        "files": 127,
+        "content_sha256": "46cd5cecc1821c38f972c4aaeab46d9e5a3fad87e58ba2f5e2d63cef30f0f452"
+      },
+      "3rdparty/TileOPs": {
+        "url": "https://github.com/tile-ai/TileOPs.git",
+        "commit": "67250e8172fa4a97c3ab7cb5b6c269169f12299b",
+        "required": false
+      },
+      "3rdparty/cutlass": {
+        "url": "https://github.com/NVIDIA/cutlass",
+        "commit": "b2dd65dc864e09688245b316ac46c4a6cd07e15c",
+        "required": false
+      },
+      "3rdparty/composable_kernel": {
+        "url": "https://github.com/ROCm/composable_kernel",
+        "commit": "b38bb492a1a55b5abb0c345962143c0f9c482cfb",
+        "required": false
+      }
+    },
+    "operator_sha256": {
+      "pre_split_mixes_kernel": "8a66275e754089ad9f0ba71a3f01255eac735e181e446fa790bd04bc6f0744d1",
+      "pre_big_fuse_kernel": "5ea75727deb4f2a1720f1aa658b5472d23d1939889927b2327a2c3efa8569ece"
+    }
+  },
+  "buddy": {
+    "url": "https://github.com/buddy-compiler/buddy-mlir.git",
+    "old": {
+      "commit": "a10fd4d4be34a49c89d5cbf52f158c7284cbac0d",
+      "tag": "release/v0.1.11",
+      "llvm_gitlink": "163d6a753b583aa6b216cd54da198e2769d249c6",
+      "buddy-opt_sha256": "b620b595f3659418b5fb8f0c2b94ad82b744b0b40e783f2d5fed168c80bc75ab"
+    },
+    "fp": {
+      "commit": "5081aad1e32ed9f5ebf96f30565b73f3c4c4eecb",
+      "pr": "https://github.com/buddy-compiler/buddy-mlir/pull/1149",
+      "llvm_gitlink": "b6987179e57e3421f3d916ac6303cc691255c129",
+      "buddy-opt_sha256": "ebe09fda3569e26a669a67b2a6e8c5944340f90f80f5c95424b59a4d5f8aeda9"
+    },
+    "both_buddy_translate_sha256": "fd5477bcd66314115c86521693d6404d821fc6cc387c36a9456b5a0c47764594",
+    "both_buddy_llc_sha256": "fbc751b73154f8376de5bbc8907f3827f098dde899cbf6b4258b42fbd5700372",
+    "used_llvm": "buddy_ztt",
+    "local_source_changes": false
+  },
+  "llvm": {
+    "frontend_mlir": {
+      "env": "AME_FRONTEND_LLVM",
+      "version": "24.0.0git",
+      "source_commit": null,
+      "acquisition": "provide a verified, separately obtained development prefix; no matching public asset verified",
+      "config": {
+        "mode": "RELEASE",
+        "assertions": false,
+        "shared_mode": "static",
+        "targets": [
+          "RISCV",
+          "X86"
+        ],
+        "eh": false,
+        "rtti": false,
+        "mlir_python": true
+      },
+      "sha256": {
+        "bin/llvm-config": "0057523531d5cd174ff86beb24bd8a157c7aff4a0168d5f745def9a407670a7b",
+        "bin/clang": "abef6e35b7847ba5d6735fb67b94be36039108c62803d59cf172500bfc87bcff",
+        "bin/llc": "0c1333318e467778dd7cd4f1ca2c0cd66e782aa45f414ac4b9fa8fbe392014c8",
+        "bin/opt": "8a70d28482ed119df3055a7b533a14760e59525a037e5ca105b7d5dc6265aa76",
+        "bin/mlir-opt": "b09010e906770de0b49967539fb6a09831fdd773beeef52fe50c2b79752cf94e",
+        "lib/libLLVMCore.a": "e1ccc6fe02c287fc82e033ea6e7a916f49f03adfe7f2c9fe523248584b0e41ec",
+        "lib/libMLIRIR.a": "40c3675ec0a41e6c3adfb9b43b4063489803b75173dd926ceb7bafad8809d021",
+        "lib/cmake/llvm/LLVMConfig.cmake": "aff6c594cf64b23d7350d85e07da5f920c5952e3a300ebfe39f91356f2efd760",
+        "lib/cmake/mlir/MLIRConfig.cmake": "257b320f0a1ea65e6c93e422ad639bf92e98d38a48b1b7691f441ae6eb916c55"
+      }
+    },
+    "buddy_ztt": {
+      "env": "AME_ZTT_LLVM",
+      "version": "24.0.0git",
+      "source_url": "https://github.com/RuyiAI-Stack/llvm-project",
+      "source_commit": "163d6a753b583aa6b216cd54da198e2769d249c6",
+      "release_asset_url": "https://github.com/buddy-compiler/buddy-mlir/releases/download/release/v0.1.11/llvm-24.0.0git-cp312-abi3-manylinux_2_28_x86_64.tar.zst",
+      "release_asset_sha256": "1fe28f9b7286e37b972e804916f705705a5f0a329c10036bab21fd7cbde76657",
+      "config": {
+        "mode": "RELEASE",
+        "assertions": false,
+        "shared_mode": "static",
+        "targets": [
+          "RISCV",
+          "NVPTX",
+          "AMDGPU",
+          "X86"
+        ],
+        "eh": false,
+        "rtti": false,
+        "mlir_python": true
+      },
+      "sha256": {
+        "bin/llvm-config": "41a4c531888d17d0dfb992eb63ea799a6ed324caf4df40a73ba5c3bc3be07a78",
+        "bin/clang": "e3716e6a68c7e69eaf79427cdc667fd44af6f101228f54186b89c40ffe4b1e17",
+        "bin/llc": "fbc751b73154f8376de5bbc8907f3827f098dde899cbf6b4258b42fbd5700372",
+        "bin/opt": "3cc2a7126411fb0f7de03700ca2c780b2ef4e8bcdce12643533b059b695f1b56",
+        "bin/mlir-opt": "691ea6c4be2f30fee675e878f5cb6628d3da9240de839d55cb684cc61bbfbb1f",
+        "bin/llvm-mc": "4c673e2d42044f5bebc3e7b6da0d7c1e699a9a5be87dd458f450bd449607de1a",
+        "bin/llvm-objdump": "55ad2638d89382455c2a54215d379c5447e3c0e416fc770e88294b73313cbcd9",
+        "lib/libLLVMCore.a": "78f01150ef24140b2806a6b4c60ff1c816b96383588e4a334622d3bec1a68149",
+        "lib/libMLIRIR.a": "c0122a916d2e2377c27b6eb833214858aae749537f53fec3360632d773dae4a6",
+        "lib/cmake/llvm/LLVMConfig.cmake": "33b4b965532539c58654595106c105299a2f71069a5bf07d0ad6096d6515692b",
+        "lib/cmake/mlir/MLIRConfig.cmake": "579522ef2f9d497718fc6d7f32f7ccbff597063653665e4f84cfcfad038fbf85"
+      }
+    },
+    "guest_linker": {
+      "env": "AME_LD_LLD",
+      "version": "LLD 21.0.0",
+      "sha256": "1defc0681850f72285dc0b0cca2c79ccc694d43a9494999adc27a7877617be16",
+      "source_commit": null,
+      "related_toolchain_gitlink": "22c930a6825636cfeb0c3db676d3cf8b57375cfa",
+      "related_source_url": "https://github.com/OpenXiangShan/AME_llvm.git"
+    }
+  },
+  "host": {
+    "os": "Ubuntu 24.04 x86_64 (WSL in archived experiment)",
+    "gcc": "13.3.0",
+    "cmake": "3.28.3",
+    "ninja": "1.11.1",
+    "flatc": "2.0.8",
+    "python": "3.12.3",
+    "runtime_numpy": "2.5.4",
+    "input_numpy": "2.3.5",
+    "torch": "2.9.1+cu130",
+    "tvm_ffi": "0.1.9",
+    "z3": "4.15.4.0"
+  },
+  "gem5_archive_only": {
+    "url": "https://github.com/OpenXiangShan/AME_gem5",
+    "branch": "ztt-v0.6-dev",
+    "base_commit": "6677b2c8f6e76363050427009d47c5481f9e53bf",
+    "spec": "Ztt v0.6",
+    "atomic": {
+      "model": "BaseAtomicSimpleCPU",
+      "sha256": "f6093eda3ccfad8f655b88e89ccc8726600a153c89bab369fe02aa77567a3fcc",
+      "source": "clean base; archived identity matches the existing artifact"
+    },
+    "timing": {
+      "model": "BaseTimingSimpleCPU",
+      "sha256": "521f41094ff5b3d0b0280f3e1dc35eb0e8ecb28494287c3cb8c4f1e65499d454",
+      "source": "same base plus local differences in src/cpu/simple/timing.cc, src/cpu/simple/timing.hh, src/cpu/translation.hh; not an upstream clean build",
+      "patch_sha256_reference_only": "108df883a3356258dbf55519a9324158723daa7e4241c479e375ae668e7243fc",
+      "exact_build_recipe_available": false
+    },
+    "scope": "BUDDY-002 pre_split_mixes N512 kernel ROI only; no simulator, config scripts, patch or raw trace redistributed"
+  },
+  "submodule_note": "files/content_sha256 是归档实验所用那份检出内容的指纹（普通文件与符号链接的模式、摘要、相对路径，按路径排序后逐行 SHA256），用于没有做 git 检出的目录副本；它与固定提交的对应关系来自当时的上游检出记录，本轮没有联网重新核对该提交。git 检出的子模块按 HEAD == commit 核对。",
+  "release_plan": "B：本仓库不含 TileLang-RISCV 源码和 Git 历史，只含三个补丁、恢复脚本和集成内容；cuda.h 等上游文件由同事直接从上游公开仓库取得。"
+}

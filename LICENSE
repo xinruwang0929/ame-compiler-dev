@@ -1,0 +1,48 @@
+ame-compiler-dev —— 使用许可（本人原创内容）
+
+English summary. The original content in this repository is NOT released under an
+open-source license. Anyone may, without asking for permission and free of charge,
+download it, build it, run it and test it, and use it for technical study and
+performance comparison. Commercial use and redistribution to third parties are
+reserved by the copyright holder. Third-party content keeps its own license; see
+THIRD-PARTY-NOTICES.md. The binding terms below are written in Chinese.
+
+版权所有 © 2026 xinruwang0929。保留所有权利。
+
+一、适用范围
+
+本许可适用于本仓库中由版权所有者原创的内容（下称“原创内容”），包括：
+  - ame-integration/ 下的脚本、文档、用例定义与 manifest、guest 驱动与启动汇编、
+    示例文件和实验结果；
+  - ame-integration/patches/ 中三个补丁里新增的代码。
+原创内容不采用 MIT、Apache-2.0 等 OSI 认可的开源许可证。第三方内容不在本许可范围内，
+见第四条和 THIRD-PARTY-NOTICES.md。
+
+二、任何人无需事先取得版权所有者的授权，即可免费：
+
+  1. 下载本仓库，并为本人的使用制作副本；
+  2. 编译、运行和测试本仓库提供的脚本，以及按其说明恢复、构建的编译器与算子；
+  3. 把本仓库用于技术学习、教学演示和性能比较，包括在自己的研究、开发或评测中
+     引用其中的方法、数据和结论（注明来源 https://github.com/xinruwang0929/ame-compiler-dev ）；
+  4. 为上述目的，在自己的副本上修改源码并开展自己的实验和优化方案。
+
+三、下列权利由版权所有者保留，需另行取得书面授权：
+
+  1. 商业使用；
+  2. 向第三方再分发、再发布或再托管原创内容的全部或实质部分
+     （为 Git、GitHub 等平台正常克隆、拉取、派生所必需的副本除外）；
+  3. 其它超出第二条范围的使用。
+
+四、第三方内容
+
+  1. 补丁所修改的上游文件属于 TileLang-RISCV 项目（MIT 许可）。应用补丁后，这些文件中
+     上游原有的部分仍受 MIT 许可并保留其版权声明，本许可不改变它们的许可条件。
+  2. 上游基线源码（包括其中的第三方文件，例如 NVIDIA cuda.h）由使用者运行的恢复脚本
+     直接从上游公开仓库取得，不属于本仓库，其使用和再分发受各自的许可约束。
+  3. Buddy-MLIR、LLVM、TVM、TileKernels、AME_gem5 等依赖按各自的许可从上游取得，
+     不包含在本仓库中。
+
+五、免责声明
+
+本仓库按“现状”提供，不附带任何明示或默示的担保。实验结果来自版权所有者归档的实验，
+不构成对任何特定结果、性能或适用性的承诺。

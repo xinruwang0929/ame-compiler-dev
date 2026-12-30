@@ -1,0 +1,54 @@
+metric,unit,old,new,delta,relative_change_pct,scope,grade,source
+Atomic ROI cycles,cycles,2206378,2598740,392362,17.78,A1/B1,A,system.cpu.numCycles
+Timing ROI cycles,cycles,4754628,5613870,859242,18.07,A2/B2,A,system.cpu.numCycles
+ROI dynamic instructions,instructions,1423240,1908434,485194,34.09,both modes,A,simInsts
+Atomic CPI,cycles/instruction,1.550250,1.361713,-0.188537,-12.16,A1/B1,A,system.cpu.cpi
+Atomic IPC,instructions/cycle,0.645057,0.734369,0.089312,13.85,A1/B1,A,system.cpu.ipc
+Timing CPI,cycles/instruction,3.340707,2.941611,-0.399096,-11.95,A2/B2,A,system.cpu.cpi
+Timing IPC,instructions/cycle,0.299338,0.339950,0.040612,13.57,A2/B2,A,system.cpu.ipc
+Load instructions,instructions,56643,67923,11280,19.91,both modes,A,system.cpu.commitStats0.numLoadInsts
+Store instructions,instructions,64157,89230,25073,39.08,both modes,A,system.cpu.commitStats0.numStoreInsts
+FloatAdd,instructions,86016,77824,-8192,-9.52,both modes,A,committedInstType::FloatAdd
+FloatMult,instructions,81920,73728,-8192,-10.00,both modes,A,committedInstType::FloatMult
+FloatDiv,instructions,45056,45056,0,0,both modes,A,committedInstType::FloatDiv
+FloatCvt,instructions,87979,87979,0,0,both modes,A,committedInstType::FloatCvt
+FloatCmp,instructions,16384,16384,0,0,both modes,A,committedInstType::FloatCmp
+FloatMisc,instructions,28672,53248,24576,85.71,both modes,A,committedInstType::FloatMisc
+FloatMemRead,instructions,53300,61492,8192,15.37,both modes,A,committedInstType::FloatMemRead
+FloatMemWrite,instructions,36868,61444,24576,66.66,both modes,A,committedInstType::FloatMemWrite
+MemRead (includes Ztt tile loads),instructions,3343,6431,3088,92.37,both modes,A,committedInstType::MemRead
+MemWrite (includes Ztt tile stores),instructions,27289,27786,497,1.82,both modes,A,committedInstType::MemWrite
+IntAlu,instructions,956413,1393478,437065,45.70,both modes,A,committedInstType::IntAlu (includes branch and address arithmetic)
+ROI address calculations,instructions,,,,,both modes,D,not independently counted
+Branches and jumps,instructions,177014,286982,109968,62.12,both modes,A,committedControl::IsControl
+Conditional branches,instructions,138433,213969,75536,54.57,both modes,A,committedControl::IsCondControl
+Matrix class,instructions,0,3584,3584,,both modes,A,committedInstType::Matrix
+Ztt configuration,instructions,0,2560,2560,,A1/B1,A,trace-atomic.json ztt_totals_by_category
+Ztt float arithmetic,instructions,0,1024,1024,,A1/B1,A,trace-atomic.json ztt_totals_by_category
+Ztt tile loads,instructions,0,1536,1536,,A1/B1,A,trace-atomic.json ztt_totals_by_category
+Ztt tile stores,instructions,0,512,512,,A1/B1,A,trace-atomic.json ztt_totals_by_category
+Ztt ownership,instructions,0,32,32,,A1/B1,A,trace-atomic.json ztt_totals_by_category
+Ztt total,instructions,0,5664,5664,,A1/B1,A,trace-atomic.json ztt_totals_by_category
+L1I accesses,requests,2206378,2598740,392362,17.78,A2/B2,A,system.cpu.icache.overallAccesses::total
+L1I demand misses,requests,32,40,8,25.00,A2/B2,A,system.cpu.icache.demandMisses::total
+L1D accesses,requests,120800,159201,38401,31.79,A2/B2,A,system.cpu.dcache.overallAccesses::total
+L1D demand misses,requests,1655,1655,0,0,A2/B2,A,system.cpu.dcache.demandMisses::total
+L1I demand miss accumulated latency,ticks,2236000,2496000,260000,11.63,A2/B2,A,system.cpu.icache.demandMissLatency::total
+L1D demand miss accumulated latency,ticks,101314000,100798000,-516000,-0.51,A2/B2,A,system.cpu.dcache.demandMissLatency::total
+MemCtrl read requests,requests,1687,1695,8,0.47,A2/B2,A,system.mem_ctrl.readReqs
+MemCtrl write requests,requests,848,859,11,1.30,A2/B2,A,system.mem_ctrl.writeReqs
+MemCtrl read bytes,bytes,107968,108480,512,0.47,A2/B2,A,system.mem_ctrl.bytesReadSys
+MemCtrl write bytes,bytes,54272,54976,704,1.30,A2/B2,A,system.mem_ctrl.bytesWrittenSys
+ELF text section,bytes,2978,3588,610,20.48,ELF static,B,llvm-readelf -SW
+Kernel static instructions,instructions,431,627,196,45.48,ELF static,B,kernel ELF disassembly
+Kernel static Ztt instructions,instructions,0,13,13,,ELF static,B,scripts/ame_ops.py on kernel ELF disassembly
+Kernel fixed stack frame,bytes,6384,6384,0,0,ELF static,B,prologue subtracts 0x1f0 and 0x1700
+Kernel conditional S6 buffer,bytes,0,64,64,,ELF static,B,0x1dc38-0x1dc3e and 0x1de46
+Kernel peak frame (excluding callees),bytes,6384,6448,64,1.00,ELF static,B,fixed frame plus conditional tile
+Kernel memref.alloca,operations,4,5,1,25.00,AME MLIR static,B,fragment buffers plus one 4x4 staging tile
+Kernel memref.alloca payload,bytes,6144,6208,64,1.04,AME MLIR static,B,static shapes times element size
+S6 dynamic instructions,instructions,103616,575600,471984,455.51,Atomic S6,C/A,old loop estimate and B1 trace summary
+S6 Atomic fetch/cycle cost,fetches,163056,856592,693536,425.34,Atomic S6,C/A,old PC loop estimate and B1 trace summary
+Non-S6 dynamic instructions,instructions,1319624,1332834,13210,1.00,Atomic non-S6,C/A,ROI instructions minus S6
+Non-S6 Atomic fetch/cycle cost,fetches,2043322,1742148,-301174,-14.74,Atomic non-S6,C/A,ROI cycles minus S6
+S6 FP payload (both scale prologues included),bytes,98368,360512,262144,266.49,S6 logical payload,C/B,scalar f32 access counts and 64 B per Ztt tile transfer

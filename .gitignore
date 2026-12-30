@@ -1,0 +1,9 @@
+# 本机配置、工作目录和构建产物
+/.ame-work/
+/ame-integration/env/local.env
+__pycache__/
+*.pyc
+
+# 由测试输入生成的张量和链接出的 ELF，不进仓库
+/ame-integration/**/*.bin
+/ame-integration/**/*.elf

@@ -1,0 +1,16 @@
+# 归档 Python 3.12 环境里的直接依赖版本（不是带哈希的完整依赖锁）。
+# torch 2.9.1+cu130 需要用你获准的 PyTorch cu130 包源；其余来自 PyPI。
+apache-tvm-ffi==0.1.9
+cloudpickle==3.1.2
+cython==3.3.0
+ml-dtypes==0.6.0
+numpy==2.5.4
+psutil==7.2.2
+setuptools==84.2.1
+torch==2.9.1+cu130
+tqdm==4.70.1
+typing-extensions==4.16.0
+z3-solver==4.15.4.0
+# 归档环境里还有 torch-c-dlpack-ext 0.1.5（TileLang 的 pyproject 列为依赖）；导出时设置了
+# TVM_FFI_DISABLE_TORCH_C_DLPACK=1，不使用它。scikit-build-core 1.1.1 和 patchelf 0.19.1.0 只在
+# 走 wheel 构建路径时需要；本指南直接用 CMake 构建，不需要。

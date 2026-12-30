@@ -1,0 +1,2 @@
+# Separate from the compiler environment. Preserve the recorded generator version.
+numpy==2.3.5

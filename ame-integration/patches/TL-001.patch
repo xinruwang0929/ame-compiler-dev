@@ -1,0 +1,712 @@
+From 752adf4e889505b6ab6fc3e5504a072589d8da41 Mon Sep 17 00:00:00 2001
+From: xinruwang0929 <269392951+xinruwang0929@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:17:22 +0800
+Subject: [PATCH] [TL-001] Support structured lowering of parallel loops
+
+Lower a T.Parallel perfect nest that has no BlockRealize to one
+linalg.generic with parallel iterators when all of the following hold:
+
+- every loop of the nest is a T.Parallel loop starting at 0 with unit
+  step and no thread binding;
+- the innermost body is a single unpredicated BufferStore whose indices
+  are exactly the loop variables, so every iteration writes a distinct
+  output element and the output shape equals the loop extents;
+- the stored value is a pure expression: intrinsics are accepted, while
+  call_extern, atomics and synchronization are rejected; each buffer load
+  is a projection or broadcast of the loop variables onto an input whose
+  shape matches the loop extents;
+- no input aliases the output. Storage identity is checked, not just the
+  Buffer object: buffers that share a data variable, or that are related
+  through match_buffer, are rejected.
+
+The loop variables become the parallel axes of the linalg.generic. The
+BlockRealize path is unchanged. A loop that does not satisfy every
+condition keeps its scf.parallel lowering, and nothing is emitted before
+the whole nest has been matched.
+
+Tests: codegen_ops gains test_bare_parallel_ops.py, which asserts the
+indexing maps and iterator types of the structured cases and that the
+unsafe ones fall back. Two assertions in
+test_cooperative_thread_rejections.py counted the scf.parallel loops of a
+thread-invariant shared-memory kernel. The two plain copies in that kernel
+are now linalg.generic, so those assertions count scf.parallel and
+linalg.generic together; its in-place update stays an scf.parallel.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/target/codegen_riscv.cc                   | 234 +++++++++++--
+ .../codegen_ops/test_bare_parallel_ops.py     | 307 ++++++++++++++++++
+ .../test_cooperative_thread_rejections.py     |  11 +-
+ 3 files changed, 518 insertions(+), 34 deletions(-)
+ create mode 100644 testing/python/riscv/codegen_ops/test_bare_parallel_ops.py
+
+diff --git a/src/target/codegen_riscv.cc b/src/target/codegen_riscv.cc
+index 1ef398e3..5992d344 100644
+--- a/src/target/codegen_riscv.cc
++++ b/src/target/codegen_riscv.cc
+@@ -1167,6 +1167,13 @@ mlir::Value LowerSupportedBinaryIntrinsicCall(mlir::OpBuilder &builder,
+   TVM_FFI_UNREACHABLE();
+ }
+ 
++// 结构化表达式的分析器（TIRToMLIRLowerer::StructuredExprAnalyzer）接受哪些东西。默认值就是原来的做法。
++struct StructuredExprOptions {
++  // 只接受纯表达式：intrinsic 之外的调用（call_extern、原子操作、同步）一律拒绝。
++  // 没有块（BlockRealize）的循环没有 T.reads / T.writes 区域可供核对，所以对它用这一档。
++  bool pure_expressions_only{false};
++};
++
+ class TIRToMLIRLowerer final
+     : private tir::StmtFunctor<void(const tir::Stmt &)>,
+       private tir::ExprFunctor<mlir::Value(const PrimExpr &)> {
+@@ -1360,8 +1367,11 @@ private:
+   class StructuredExprAnalyzer final
+       : private tir::ExprFunctor<bool(const PrimExpr &)> {
+   public:
+-    explicit StructuredExprAnalyzer(llvm::ArrayRef<tir::Var> block_vars)
+-        : block_vars_(block_vars.begin(), block_vars.end()) {}
++    explicit StructuredExprAnalyzer(
++        llvm::ArrayRef<tir::Var> block_vars,
++        StructuredExprOptions options = StructuredExprOptions())
++        : block_vars_(block_vars.begin(), block_vars.end()),
++          options_(options) {}
+ 
+     bool Analyze(const PrimExpr &expr) { return VisitExpr(expr); }
+ 
+@@ -1488,6 +1498,12 @@ private:
+       return true;
+     }
+     bool VisitExpr_(const tir::CallNode *op) final {
++      if (options_.pure_expressions_only &&
++          (op->op.as<OpNode>() == nullptr ||
++           !(IsSupportedUnaryMathCall(op) || IsSupportedUnaryIntrinsicCall(op) ||
++             IsSupportedBinaryIntrinsicCall(op)))) {
++        return false;
++      }
+       if (IsInfinityCall(op)) {
+         return true;
+       }
+@@ -1549,6 +1565,7 @@ private:
+     }
+ 
+     std::vector<tir::Var> block_vars_;
++    StructuredExprOptions options_;
+     std::vector<tir::Buffer> input_buffers_;
+     std::unordered_map<const Object *, StructuredIndexPattern> input_patterns_;
+   };
+@@ -5467,6 +5484,32 @@ private:
+     }
+   }
+ 
++  // 与 ValidateLowerableBufferLayout 相同的条件，但不满足时返回 false（调用方回退到循环路径），不报错。
++  bool HasLowerableBufferLayout(const tir::Buffer &buffer) const {
++    if (!IsLowerableScalarType(buffer->dtype)) {
++      return false;
++    }
++    if (!(buffer->strides.empty() ||
++          buffer->strides.size() == buffer->shape.size())) {
++      return false;
++    }
++    for (const PrimExpr &stride : buffer->strides) {
++      if (std::optional<int64_t> static_stride =
++              GetOptionalStaticInt(stride)) {
++        if (static_stride.value() <= 0) {
++          return false;
++        }
++      }
++    }
++    if (std::optional<int64_t> static_offset =
++            GetOptionalStaticInt(buffer->elem_offset)) {
++      if (static_offset.value() < 0) {
++        return false;
++      }
++    }
++    return true;
++  }
++
+   void ValidateBoundLocalAllocationExpr(const tir::Buffer &buffer,
+                                         const PrimExpr &expr,
+                                         const char *field_name) {
+@@ -9793,6 +9836,135 @@ private:
+     return mlir::Value();
+   }
+ 
++  // 两个 buffer 是否可能指向同一块存储。只比较 Buffer 对象是不够的：T.alloc_buffer(data=...)、
++  // T.match_buffer 出来的视图与源 buffer 是不同的 Buffer 对象，内存却重叠。
++  // 这里看三样：是不是同一个对象、是不是同一个 data、是不是通过 match_buffer 关系同源。
++  // 不同的函数参数之间假定不重叠（T.Parallel 原有的并行语义也是这样假定的）。
++  bool BuffersMayAlias(const tir::Buffer &left, const tir::Buffer &right) const {
++    if (left.get() == right.get() || left->data.get() == right->data.get()) {
++      return true;
++    }
++    const tir::BufferNode *left_root = MatchBufferRoot(left);
++    const tir::BufferNode *right_root = MatchBufferRoot(right);
++    return left_root == right_root;
++  }
++
++  // 沿 match_buffer 关系（目标 -> 源）追溯到的根 buffer；没有这种关系时就是它自己。
++  const tir::BufferNode *MatchBufferRoot(const tir::Buffer &buffer) const {
++    const tir::BufferNode *current = buffer.get();
++    for (int depth = 0; depth < 32; ++depth) {
++      auto it = match_buffer_source_.find(current);
++      if (it == match_buffer_source_.end()) {
++        break;
++      }
++      current = it->second;
++    }
++    return current;
++  }
++
++  void RememberMatchBufferSource(const tir::MatchBufferRegion &match_buffer) {
++    match_buffer_source_[match_buffer->buffer.get()] =
++        match_buffer->source->buffer.get();
++  }
++
++  // 逐元素循环嵌套的输出和输入检查，两条匹配路径共用（带 BlockRealize 的原有路径，和下面没有 BlockRealize 的
++  // T.Parallel 路径）。调用之前 match 的 loops、store、block_vars 已经填好；返回 false 表示不匹配，调用方照原样走循环路径。
++  // strict_aliasing：输入和输出除了是不同的 Buffer 对象，还要求不是同一块存储（BuffersMayAlias）。
++  bool CheckElementwiseNestAccesses(ElementwiseLoopNestMatch *match,
++                                    StructuredExprAnalyzer &analyzer,
++                                    bool strict_aliasing) {
++    const tir::Buffer &output_buffer = match->store->buffer;
++    if (!HasLowerableBufferLayout(output_buffer) ||
++        output_buffer->shape.size() != match->loops.size()) {
++      return false;
++    }
++    for (size_t i = 0; i < match->loops.size(); ++i) {
++      if (!analyzer_.CanProveEqual(output_buffer->shape[i],
++                                   match->loops[i]->extent)) {
++        return false;
++      }
++    }
++
++    if (!analyzer.Analyze(match->store->value)) {
++      return false;
++    }
++    match->input_buffers = analyzer.input_buffers();
++
++    for (const tir::Buffer &input_buffer : match->input_buffers) {
++      const bool aliases_output =
++          strict_aliasing ? BuffersMayAlias(input_buffer, output_buffer)
++                          : input_buffer.get() == output_buffer.get();
++      if (aliases_output) {
++        return false;
++      }
++      if (!ValidateBufferForPattern(input_buffer,
++                                    analyzer.input_pattern(input_buffer),
++                                    match->loops)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  // 没有 BlockRealize 的 T.Parallel 完美嵌套：每一层都是 kParallel、从 0 开始、步长 1、没有线程绑定，
++  // 最内层的循环体只是一个没有谓词的 BufferStore，存储下标按顺序正好是各层循环变量。
++  // 各层循环变量充当 linalg.generic 的 parallel 轴。T.Parallel 的语义就是各次迭代独立、无序，
++  // 所以发射成全 parallel 迭代轴的 linalg.generic 不改变语义；下面每一条都是在证明这一点，证明不了就返回 false。
++  bool MatchBareParallelElementwiseNest(const tir::ForNode *outer,
++                                        ElementwiseLoopNestMatch *match) {
++    *match = ElementwiseLoopNestMatch();
++    const tir::ForNode *current = outer;
++    while (true) {
++      if (current->kind != tir::ForKind::kParallel ||
++          current->thread_binding.defined() || !tir::is_zero(current->min) ||
++          (current->step.defined() &&
++           !tir::is_one(current->step.value()))) {
++        return false;
++      }
++      match->loops.push_back(current);
++      if (const auto *inner = current->body.as<tir::ForNode>()) {
++        current = inner;
++        continue;
++      }
++      break;
++    }
++
++    // 最内层的循环体：只允许外面多套几层只有一条语句的 SeqStmt（它不带语义）。多条语句、Let、If、
++    // Assert、Evaluate 等都算循环里还有别的事情，不匹配。
++    tir::Stmt body = current->body;
++    for (int depth = 0; depth < 8; ++depth) {
++      const auto *seq = body.as<tir::SeqStmtNode>();
++      if (seq == nullptr || seq->seq.size() != 1) {
++        break;
++      }
++      body = seq->seq[0];
++    }
++    const auto *store = body.as<tir::BufferStoreNode>();
++    if (store == nullptr || store->predicate.defined() ||
++        store->value.dtype().lanes() != 1 ||
++        store->buffer->dtype.lanes() != 1) {
++      return false;
++    }
++
++    // 每次迭代写的是输出的不同元素（恒等下标，正好用上每一层循环变量，见上面的形状检查），
++    // 所以输出上的写不会有冲突；读只出现在这个存储的表达式里。
++    for (const tir::ForNode *loop : match->loops) {
++      match->block_vars.push_back(loop->loop_var);
++    }
++    if (!IndicesMatchIdentityVars(store->indices, match->block_vars)) {
++      return false;
++    }
++    match->store = store;
++
++    StructuredExprOptions options;
++    options.pure_expressions_only = true;
++    StructuredExprAnalyzer analyzer(match->block_vars, options);
++    // 没有 BlockRealize，就没有 T.reads / T.writes 区域可以参考：输入和输出必须能证明不是同一块存储，
++    // 表达式必须没有副作用，buffer 的布局不能降级时回退而不报错。
++    return CheckElementwiseNestAccesses(match, analyzer,
++                                        /*strict_aliasing=*/true);
++  }
++
+   bool MatchElementwiseLoopNest(const tir::ForNode *outer,
+                                 ElementwiseLoopNestMatch *match) {
+     const tir::ForNode *current = outer;
+@@ -9809,8 +9981,16 @@ private:
+         continue;
+       }
+       match->block_realize = current->body.as<tir::BlockRealizeNode>();
+-      if (match->block_realize == nullptr ||
+-          !tir::is_one(match->block_realize->predicate)) {
++      if (match->block_realize == nullptr) {
++        // 循环体不是 BlockRealize：按没有块的 T.Parallel 完美嵌套再试一次。
++        ElementwiseLoopNestMatch bare;
++        if (!MatchBareParallelElementwiseNest(outer, &bare)) {
++          return false;
++        }
++        *match = std::move(bare);
++        return true;
++      }
++      if (!tir::is_one(match->block_realize->predicate)) {
+         return false;
+       }
+       break;
+@@ -9844,35 +10024,12 @@ private:
+       return false;
+     }
+ 
++    // 带 BlockRealize 的原有路径：输入和输出只比较 Buffer 对象，保持原来的做法。
+     const tir::Buffer &output_buffer = match->store->buffer;
+     ValidateLowerableBufferLayout(output_buffer);
+-    if (output_buffer->shape.size() != match->loops.size()) {
+-      return false;
+-    }
+-    for (size_t i = 0; i < match->loops.size(); ++i) {
+-      if (!analyzer_.CanProveEqual(output_buffer->shape[i],
+-                                   match->loops[i]->extent)) {
+-        return false;
+-      }
+-    }
+-
+     StructuredExprAnalyzer analyzer(match->block_vars);
+-    if (!analyzer.Analyze(match->store->value)) {
+-      return false;
+-    }
+-    match->input_buffers = analyzer.input_buffers();
+-
+-    for (const tir::Buffer &input_buffer : match->input_buffers) {
+-      if (input_buffer.get() == output_buffer.get()) {
+-        return false;
+-      }
+-      if (!ValidateBufferForPattern(input_buffer,
+-                                    analyzer.input_pattern(input_buffer),
+-                                    match->loops)) {
+-        return false;
+-      }
+-    }
+-    return true;
++    return CheckElementwiseNestAccesses(match, analyzer,
++                                        /*strict_aliasing=*/false);
+   }
+ 
+   bool MatchReductionLoopNest(const tir::ForNode *outer,
+@@ -9990,8 +10147,14 @@ private:
+ 
+   bool ValidateBufferForPattern(const tir::Buffer &buffer,
+                                 const StructuredIndexPattern &pattern,
+-                                llvm::ArrayRef<const tir::ForNode *> loops) {
+-    ValidateLowerableBufferLayout(buffer);
++                                llvm::ArrayRef<const tir::ForNode *> loops,
++                                bool report_layout_errors = true) {
++    if (!HasLowerableBufferLayout(buffer)) {
++      if (report_layout_errors) {
++        ValidateLowerableBufferLayout(buffer);   // 原来的做法：报错
++      }
++      return false;
++    }
+     if (buffer->shape.size() != pattern.dims.size()) {
+       return false;
+     }
+@@ -10543,6 +10706,7 @@ private:
+       }
+       for (const tir::MatchBufferRegion &match_buffer :
+            deferred.match_buffers) {
++        RememberMatchBufferSource(match_buffer);
+         mlir::Value subview = CreateSubview(match_buffer);
+         BindBufferAliases(match_buffer->buffer, subview, &saved_bindings,
+                           &saved_buffer_owners);
+@@ -12422,6 +12586,7 @@ private:
+         deferred.match_buffers.push_back(match_buffer);
+         continue;
+       }
++      RememberMatchBufferSource(match_buffer);
+       mlir::Value subview = CreateSubview(match_buffer);
+       BindBufferAliases(match_buffer->buffer, subview, &saved_bindings,
+                         &saved_buffer_owners);
+@@ -13000,6 +13165,11 @@ private:
+   PackedScalarViewMap packed_scalar_view_bindings_;
+   PackedDataOwnerMap packed_data_owner_;
+   BufferOwnerMap buffer_owner_;
++  // 见过的 match_buffer 关系（目标 buffer -> 源 buffer），BuffersMayAlias() 用它判断两个 Buffer 对象是否同源。
++  // 只增不删：离开作用域之后关系仍然留着，所以判断是偏保守的（可能把已经不重叠的两个 buffer 当作可能重叠，
++  // 结果是回退到循环路径）。
++  std::unordered_map<const tir::BufferNode *, const tir::BufferNode *>
++      match_buffer_source_;
+   std::unordered_map<const Object *, std::vector<DeferredLoopBindings>>
+       deferred_loop_bindings_;
+   std::unordered_map<const Object *, int> prebound_thread_local_block_buffers_;
+diff --git a/testing/python/riscv/codegen_ops/test_bare_parallel_ops.py b/testing/python/riscv/codegen_ops/test_bare_parallel_ops.py
+new file mode 100644
+index 00000000..5e29f465
+--- /dev/null
++++ b/testing/python/riscv/codegen_ops/test_bare_parallel_ops.py
+@@ -0,0 +1,307 @@
++"""T.Parallel loops without a T.block (bare parallel nests).
++
++A T.Parallel perfect nest is lowered to one linalg.generic with parallel iterators when every loop of the
++nest is a T.Parallel loop starting at 0 with unit step and no thread binding, and the innermost body is
++a single unpredicated BufferStore whose indices are exactly the loop variables. The loop variables are
++the parallel axes of the linalg.generic. Anything else keeps the scf.parallel lowering.
++
++These cases assert the structure of the generated linalg.generic (indexing maps, iterator types) and
++that the loops which must not be structured fall back.
++"""
++
++from __future__ import annotations
++
++import re
++
++import pytest
++
++from harness import T, assert_contains_all, lower_tilelang_prim_to_mlir
++
++PARALLEL_NEST = "scf.parallel"
++
++
++def _lower(func, symbol: str):
++    return lower_tilelang_prim_to_mlir(func, symbol, f"tl001/{symbol}")
++
++
++# ------------------------------------------------------------------------------ structured
++
++def test_bare_parallel_2d_column_broadcast():
++    @T.prim_func
++    def parallel_ew_2d(
++        A: T.Tensor((4, 4), "int32"),
++        B: T.Tensor((4,), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j] = A[i, j] + B[j]
++
++    source = _lower(parallel_ew_2d, "parallel_ew_2d")
++
++    assert_contains_all(
++        source,
++        (
++            "#map = affine_map<(d0, d1) -> (d0, d1)>",
++            "#map1 = affine_map<(d0, d1) -> (d1)>",
++            'indexing_maps = [#map, #map1, #map]',
++            'iterator_types = ["parallel", "parallel"]',
++            "ins(%arg0, %arg1 : memref<4x4xi32>, memref<4xi32>)",
++            "outs(%arg2 : memref<4x4xi32>)",
++        ),
++    )
++    # One block argument per input and one for the output; the body is the add of the two inputs.
++    assert re.search(r"\^bb0\(%in: i32, %in_\d+: i32, %out: i32\)", source), source
++    assert re.search(r"%\w+ = arith\.addi %in, %in_\d+ : i32", source), source
++    assert re.search(r"linalg\.yield %\w+ : i32", source), source
++    assert source.count("linalg.generic") == 1
++    assert PARALLEL_NEST not in source
++
++
++def test_bare_parallel_1d_identity():
++    @T.prim_func
++    def parallel_ew_1d(
++        A: T.Tensor((8,), "int32"),
++        B: T.Tensor((8,), "int32"),
++        C: T.Tensor((8,), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i in T.Parallel(8):
++                C[i] = A[i] * B[i]
++
++    source = _lower(parallel_ew_1d, "parallel_ew_1d")
++
++    assert_contains_all(
++        source,
++        (
++            "#map = affine_map<(d0) -> (d0)>",
++            "indexing_maps = [#map, #map, #map]",
++            'iterator_types = ["parallel"]',
++        ),
++    )
++    assert re.search(r"%\w+ = arith\.muli %in, %in_\d+ : i32", source), source
++    assert source.count("linalg.generic") == 1
++    assert PARALLEL_NEST not in source
++
++
++def test_bare_parallel_row_broadcast_on_rectangular_output():
++    @T.prim_func
++    def parallel_row_bcast(
++        A: T.Tensor((4, 8), "int32"),
++        B: T.Tensor((4,), "int32"),
++        C: T.Tensor((4, 8), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 8):
++                C[i, j] = A[i, j] * B[i]
++
++    source = _lower(parallel_row_bcast, "parallel_row_bcast")
++
++    assert_contains_all(
++        source,
++        (
++            "#map1 = affine_map<(d0, d1) -> (d0)>",
++            "ins(%arg0, %arg1 : memref<4x8xi32>, memref<4xi32>)",
++            "outs(%arg2 : memref<4x8xi32>)",
++        ),
++    )
++    assert source.count("linalg.generic") == 1
++    assert PARALLEL_NEST not in source
++
++
++def test_bare_parallel_with_pure_math_intrinsic():
++    @T.prim_func
++    def parallel_sigmoid(
++        A: T.Tensor((4, 4), "float32"),
++        B: T.Tensor((4,), "float32"),
++        C: T.Tensor((4, 4), "float32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j] = T.sigmoid(A[i, j] * B[j])
++
++    source = _lower(parallel_sigmoid, "parallel_sigmoid")
++
++    # tir.sigmoid is lowered inside the linalg region as 1 / (1 + exp(-x)); the math intrinsic is accepted
++    # as a pure call, so the loop is structured.
++    assert source.count("linalg.generic") == 1
++    assert "math.exp" in source
++    assert "arith.divf" in source
++    assert PARALLEL_NEST not in source
++
++
++# ------------------------------------------------------------------------------ not structured
++
++def _in_place():
++    @T.prim_func
++    def in_place(
++        B: T.Tensor((4,), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j] = C[i, j] + B[j]
++
++    return in_place
++
++
++def _two_statements():
++    @T.prim_func
++    def two_statements(
++        A: T.Tensor((4, 4), "int32"),
++        B: T.Tensor((4,), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++        D: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j] = A[i, j] + B[j]
++                D[i, j] = A[i, j]
++
++    return two_statements
++
++
++def _loop_index_as_value():
++    @T.prim_func
++    def loop_index_as_value(
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j] = i
++
++    return loop_index_as_value
++
++
++def _non_identity_store():
++    @T.prim_func
++    def non_identity_store(
++        A: T.Tensor((4, 4), "int32"),
++        C: T.Tensor((4, 8), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j * 2] = A[i, j]
++
++    return non_identity_store
++
++
++def _serial_outer_parallel_inner():
++    @T.prim_func
++    def serial_outer_parallel_inner(
++        A: T.Tensor((4, 8), "int32"),
++        B: T.Tensor((8,), "int32"),
++        C: T.Tensor((4, 8), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i in T.serial(4):
++                for j in T.Parallel(8):
++                    C[i, j] = A[i, j] + B[j]
++
++    return serial_outer_parallel_inner
++
++
++def _if_in_body():
++    @T.prim_func
++    def if_in_body(
++        A: T.Tensor((4, 4), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                if A[i, j] > 0:
++                    C[i, j] = A[i, j]
++                else:
++                    C[i, j] = 0
++
++    return if_in_body
++
++
++def _let_in_body():
++    @T.prim_func
++    def let_in_body(
++        A: T.Tensor((4, 4), "int32"),
++        B: T.Tensor((4,), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                with T.LetStmt(A[i, j] * 2) as t:
++                    C[i, j] = t + B[j]
++
++    return let_in_body
++
++
++def _one_buffer_two_access_patterns():
++    @T.prim_func
++    def one_buffer_two_access_patterns(
++        A: T.Tensor((4, 4), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j] = A[i, j] + A[j, i]
++
++    return one_buffer_two_access_patterns
++
++
++def _input_and_output_share_storage():
++    # X and Y are different buffers that share one storage (Y is allocated with data=X.data).
++    # Comparing Buffer objects alone would not see that the loop reads and writes the same memory.
++    @T.prim_func
++    def input_and_output_share_storage(
++        A: T.Tensor((4, 4), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            X = T.alloc_fragment((4, 4), "int32")
++            T.copy(A, X)
++            Y = T.alloc_buffer((4, 4), "int32", scope="local.fragment", data=X.data)
++            for i, j in T.Parallel(4, 4):
++                Y[i, j] = X[i, j] + 1
++            T.copy(Y, C)
++
++    return input_and_output_share_storage
++
++
++NOT_STRUCTURED = (
++    ("in_place", _in_place),
++    ("two_statements", _two_statements),
++    ("loop_index_as_value", _loop_index_as_value),
++    ("non_identity_store", _non_identity_store),
++    ("serial_outer_parallel_inner", _serial_outer_parallel_inner),
++    ("if_in_body", _if_in_body),
++    ("let_in_body", _let_in_body),
++    ("one_buffer_two_access_patterns", _one_buffer_two_access_patterns),
++    ("input_and_output_share_storage", _input_and_output_share_storage),
++)
++
++
++@pytest.mark.parametrize("name,make_func", NOT_STRUCTURED, ids=[name for name, _ in NOT_STRUCTURED])
++def test_bare_parallel_is_not_structured(name, make_func):
++    source = _lower(make_func(), name)
++
++    assert "linalg.generic" not in source, source
++    assert PARALLEL_NEST in source
++
++
++def test_separate_allocations_with_the_same_loop_are_structured():
++    # Control for input_and_output_share_storage: the same loop with Y allocated separately.
++    @T.prim_func
++    def separate_allocations(
++        A: T.Tensor((4, 4), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            X = T.alloc_fragment((4, 4), "int32")
++            T.copy(A, X)
++            Y = T.alloc_fragment((4, 4), "int32")
++            for i, j in T.Parallel(4, 4):
++                Y[i, j] = X[i, j] + 1
++            T.copy(Y, C)
++
++    source = _lower(separate_allocations, "separate_allocations")
++
++    assert source.count("linalg.generic") == 1
++    assert re.search(r"%\w+ = arith\.addi %in, %c\w* : i32", source), source
++    assert PARALLEL_NEST not in source
+diff --git a/testing/python/riscv/codegen_ops/test_cooperative_thread_rejections.py b/testing/python/riscv/codegen_ops/test_cooperative_thread_rejections.py
+index 5869eff0..2f0109cb 100644
+--- a/testing/python/riscv/codegen_ops/test_cooperative_thread_rejections.py
++++ b/testing/python/riscv/codegen_ops/test_cooperative_thread_rejections.py
+@@ -1489,7 +1489,10 @@ def test_thread_invariant_shared_alloc_lowers_with_cta_scoped_buffer():
+ 
+     assert "tvm_storage_sync" not in source
+     assert "memref.alloca" in source
+-    assert "scf.parallel" in source
++    # Both loops are lowered once each, as parallel loops. A T.Parallel loop whose body is a single
++    # unpredicated store with identity indices becomes linalg.generic; any other T.Parallel loop
++    # stays an scf.parallel.
++    assert source.count("scf.parallel") + source.count("linalg.generic") == 2
+ 
+ 
+ def test_thread_invariant_shared_sync_phases_execute_once_per_cta():
+@@ -1500,7 +1503,11 @@ def test_thread_invariant_shared_sync_phases_execute_once_per_cta():
+     )
+ 
+     assert "tvm_storage_sync" not in source
+-    assert source.count("scf.parallel") == 3
++    # Three loops, each lowered once. The two plain copies become linalg.generic; the in-place
++    # update scratch[i] = scratch[i] * 2.0 reads and writes the same buffer and stays scf.parallel.
++    assert source.count("scf.parallel") + source.count("linalg.generic") == 3
++    assert source.count("linalg.generic") == 2
++    assert source.count("scf.parallel") == 1
+     # The entire thread-invariant launch runs once, including all barriers.
+     assert source.count("scf.for") == 2
+ 
+-- 
+2.43.0
+

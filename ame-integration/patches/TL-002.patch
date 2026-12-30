@@ -1,0 +1,969 @@
+From 237be02e5216faba7ad1e067676846976509a734 Mon Sep 17 00:00:00 2001
+From: xinruwang0929 <269392951+xinruwang0929@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:35:15 +0800
+Subject: [PATCH] [TL-002] Lower constant offsets and scalar inputs of
+ elementwise loops
+
+Extend the elementwise lowering (the BlockRealize path and the bare
+T.Parallel path of TL-001) to input accesses that are not a whole input
+indexed by the loop variables:
+
+- an index that is a loop variable plus a constant integer offset, or an
+  access that covers only part of a dimension, is lowered to a
+  memref.subview: its offsets are the constant offsets, its sizes are the
+  loop extents and its strides are one, and the linalg.generic indexes the
+  subview by the loop variables. The result type of the subview keeps the
+  strides and the offset of the source memref.
+- a load whose indices are all constants does not depend on the
+  iteration. It is loaded once, at the place of the loop, and passed to
+  the linalg.generic as a scalar input whose indexing map is empty.
+
+A nest is lowered only when every check passes:
+
+- the accessed box [offset, offset + extent) of every dimension is proven
+  to lie inside the input, and the loop extents are positive integer
+  constants;
+- a constant-index load is proven to lie inside its buffer, and its
+  buffer is not the output;
+- as soon as a subview or a scalar input is used, an input and the
+  output must be provably distinct storage (BuffersMayAlias), on the
+  BlockRealize path as well; whole-buffer inputs on that path keep the
+  old check that compares Buffer objects;
+- a buffer is not accessed in two different ways by the same loop, for
+  example by loop variables and by a constant index;
+- the memref type of an input that needs a subview, and the type of that
+  subview, can be inferred before anything is emitted.
+
+Everything is decided first and emitted afterwards: a loop that fails any
+check keeps its ordinary lowering, and no load, subview or partial
+linalg.generic is left behind. Reduction loops keep their previous rules
+and do not accept offsets or scalar loads.
+
+The lowering keeps the arithmetic of the loop body as written, including
+the order of floating-point operations.
+
+Tests: codegen_ops gains test_offset_and_scalar_ops.py with the
+structured cases (constant offset, an access narrower than the input,
+a constant-index load, and a bare T.Parallel loop that combines all
+three) and the cases that must fall back (offset out of range, negative
+offset, constant index out of range, a scalar read from the output, one
+buffer with two accesses, a scaled index, a symbolic input width).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/target/codegen_riscv.cc                   | 482 ++++++++++++++++--
+ .../codegen_ops/test_offset_and_scalar_ops.py | 229 +++++++++
+ 2 files changed, 665 insertions(+), 46 deletions(-)
+ create mode 100644 testing/python/riscv/codegen_ops/test_offset_and_scalar_ops.py
+
+diff --git a/src/target/codegen_riscv.cc b/src/target/codegen_riscv.cc
+index 5992d344..43c3aed2 100644
+--- a/src/target/codegen_riscv.cc
++++ b/src/target/codegen_riscv.cc
+@@ -1172,6 +1172,10 @@ struct StructuredExprOptions {
+   // 只接受纯表达式：intrinsic 之外的调用（call_extern、原子操作、同步）一律拒绝。
+   // 没有块（BlockRealize）的循环没有 T.reads / T.writes 区域可供核对，所以对它用这一档。
+   bool pure_expressions_only{false};
++  // 接受两类进一步的输入访问（只在逐元素循环上开启，归约循环保持原来的做法）：
++  //   下标是“循环变量 + 常量偏移”，或者被访问的范围 [0, 循环范围) 比 buffer 的那一维小：发射 memref.subview；
++  //   下标全是常数的取值：它不随迭代变化，在循环之前加载一次，作为标量输入传给 linalg.generic。
++  bool allow_offset_and_scalar{false};
+ };
+ 
+ class TIRToMLIRLowerer final
+@@ -1227,6 +1231,8 @@ private:
+     const tir::BufferStoreNode *store{nullptr};
+     llvm::SmallVector<tir::Var, 4> block_vars;
+     std::vector<tir::Buffer> input_buffers;
++    // 只读的常量取值（buffer + 常量下标），按第一次出现的顺序。
++    std::vector<std::pair<tir::Buffer, Array<PrimExpr>>> scalar_loads;
+   };
+ 
+   struct DeferredLoopBindings {
+@@ -1334,9 +1340,11 @@ private:
+ 
+   struct StructuredIndexPattern {
+     llvm::SmallVector<unsigned, 4> dims;
++    // 每一维的常量偏移：下标 = 循环变量 + offset。全是 0 时留空，所以 operator== 对原来的访问模式的含义不变。
++    llvm::SmallVector<int64_t, 4> offsets;
+ 
+     bool operator==(const StructuredIndexPattern &other) const {
+-      return dims == other.dims;
++      return dims == other.dims && offsets == other.offsets;
+     }
+   };
+ 
+@@ -1386,6 +1394,12 @@ private:
+       return it->second;
+     }
+ 
++    // 只读的常量取值（buffer + 常量下标），按第一次出现的顺序。只有 allow_offset_and_scalar 时才可能有。
++    const std::vector<std::pair<tir::Buffer, Array<PrimExpr>>> &
++    scalar_loads() const {
++      return scalar_loads_;
++    }
++
+   private:
+     using tir::ExprFunctor<bool(const PrimExpr &)>::VisitExpr;
+ 
+@@ -1393,9 +1407,17 @@ private:
+     ClassifyIndices(const Array<PrimExpr> &indices) const {
+       StructuredIndexPattern pattern;
+       pattern.dims.reserve(indices.size());
++      bool has_offset = false;
+       size_t next_block_dim = 0;
+       for (const PrimExpr &index : indices) {
+-        const auto *var = index.as<tir::VarNode>();
++        const tir::VarNode *var = index.as<tir::VarNode>();
++        int64_t offset = 0;
++        if (var == nullptr && options_.allow_offset_and_scalar) {
++          if (!MatchVarWithConstantOffset(index, &var, &offset)) {
++            return std::nullopt;
++          }
++          has_offset = true;
++        }
+         if (var == nullptr) {
+           return std::nullopt;
+         }
+@@ -1412,6 +1434,11 @@ private:
+         if (!matched) {
+           return std::nullopt;
+         }
++        pattern.offsets.push_back(offset);
++      }
++      if (!has_offset) {
++        // 没有偏移时 offsets 留空，与原来的访问模式相同
++        pattern.offsets.clear();
+       }
+       return pattern;
+     }
+@@ -1433,6 +1460,22 @@ private:
+       if (op->predicate.defined() && !tir::is_one(op->predicate.value())) {
+         return false;
+       }
++      if (options_.allow_offset_and_scalar &&
++          IsConstantIndexAccess(op->indices)) {
++        // 只读的常量取值：不随迭代变化。同一个 buffer 不能既按循环变量访问又做常量取值，
++        // 也不能有两个不同的常量取值（否则同一个 buffer 在这个循环里就有两种访问方式，容易混淆）；
++        // 同一个取值出现多次时合并成一个。
++        if (input_patterns_.count(op->buffer.get()) != 0) {
++          return false;
++        }
++        for (const auto &access : scalar_loads_) {
++          if (access.first.get() == op->buffer.get()) {
++            return SameConstantIndices(access.second, op->indices);
++          }
++        }
++        scalar_loads_.emplace_back(op->buffer, op->indices);
++        return true;
++      }
+       std::optional<StructuredIndexPattern> pattern =
+           ClassifyIndices(op->indices);
+       if (!pattern.has_value()) {
+@@ -1567,6 +1610,7 @@ private:
+     std::vector<tir::Var> block_vars_;
+     StructuredExprOptions options_;
+     std::vector<tir::Buffer> input_buffers_;
++    std::vector<std::pair<tir::Buffer, Array<PrimExpr>>> scalar_loads_;
+     std::unordered_map<const Object *, StructuredIndexPattern> input_patterns_;
+   };
+ 
+@@ -1577,10 +1621,16 @@ private:
+         TIRToMLIRLowerer *outer, llvm::ArrayRef<tir::Var> block_vars,
+         llvm::ArrayRef<tir::Buffer> input_buffers,
+         llvm::ArrayRef<mlir::Value> input_values,
+-        llvm::ArrayRef<StructuredIndexPattern> input_patterns)
+-        : outer_(outer), block_vars_(block_vars.begin(), block_vars.end()) {
++        llvm::ArrayRef<StructuredIndexPattern> input_patterns,
++        llvm::ArrayRef<std::pair<tir::Buffer, Array<PrimExpr>>>
++            scalar_accesses = {},
++        llvm::ArrayRef<mlir::Value> scalar_values = {})
++        : outer_(outer), block_vars_(block_vars.begin(), block_vars.end()),
++          scalar_accesses_(scalar_accesses.begin(), scalar_accesses.end()),
++          scalar_values_(scalar_values.begin(), scalar_values.end()) {
+       ICHECK_EQ(input_buffers.size(), input_values.size());
+       ICHECK_EQ(input_buffers.size(), input_patterns.size());
++      ICHECK_EQ(scalar_accesses.size(), scalar_values.size());
+       for (size_t i = 0; i < input_buffers.size(); ++i) {
+         input_values_[input_buffers[i].get()] = {input_values[i],
+                                                  input_patterns[i]};
+@@ -1598,8 +1648,18 @@ private:
+         return false;
+       }
+       for (size_t i = 0; i < indices.size(); ++i) {
+-        const auto *var = indices[i].as<tir::VarNode>();
+-        if (var == nullptr || pattern.dims[i] >= block_vars_.size() ||
++        const tir::VarNode *var = indices[i].as<tir::VarNode>();
++        int64_t offset = 0;
++        const int64_t expected =
++            i < pattern.offsets.size() ? pattern.offsets[i] : 0;
++        if (var == nullptr) {
++          // 下标是“循环变量 + 常量”：与分析时识别出的访问模式一致才行。
++          if (expected == 0 ||
++              !MatchVarWithConstantOffset(indices[i], &var, &offset)) {
++            return false;
++          }
++        }
++        if (offset != expected || pattern.dims[i] >= block_vars_.size() ||
+             var != block_vars_[pattern.dims[i]].get()) {
+           return false;
+         }
+@@ -1620,6 +1680,14 @@ private:
+       ICHECK(!op->predicate.defined() || tir::is_one(op->predicate.value()))
+           << "Predicated buffer loads are not supported in linalg.generic "
+              "region lowering";
++      // 只读的常量取值：用循环之前加载好的那个标量。
++      for (size_t i = 0; i < scalar_accesses_.size(); ++i) {
++        if (scalar_accesses_[i].first.get() == op->buffer.get() &&
++            SameConstantIndices(scalar_accesses_[i].second, op->indices)) {
++          return outer_->CastValue(scalar_values_[i], op->buffer->dtype,
++                                   op->dtype);
++        }
++      }
+       auto it = input_values_.find(op->buffer.get());
+       ICHECK(it != input_values_.end())
+           << "Unbound structured input buffer in linalg region lowering: "
+@@ -2073,6 +2141,8 @@ private:
+       StructuredIndexPattern pattern;
+     };
+     std::unordered_map<const Object *, InputBinding> input_values_;
++    std::vector<std::pair<tir::Buffer, Array<PrimExpr>>> scalar_accesses_;
++    std::vector<mlir::Value> scalar_values_;
+   };
+ 
+   using ValueMap = std::unordered_map<const Object *, mlir::Value>;
+@@ -2449,6 +2519,65 @@ private:
+     return true;
+   }
+ 
++  // 下标是不是“循环变量 + 常量偏移”：v + c、c + v 或 v - c（v - c 的偏移是负的，范围检查会拒绝它）。
++  // 是的话返回 true，并给出变量和偏移。
++  static bool MatchVarWithConstantOffset(const PrimExpr &index,
++                                         const tir::VarNode **var,
++                                         int64_t *offset) {
++    if (const auto *add = index.as<tir::AddNode>()) {
++      const auto *left = add->a.as<tir::VarNode>();
++      const auto *right = add->b.as<IntImmNode>();
++      if (left != nullptr && right != nullptr) {
++        *var = left;
++        *offset = right->value;
++        return true;
++      }
++      left = add->b.as<tir::VarNode>();
++      right = add->a.as<IntImmNode>();
++      if (left != nullptr && right != nullptr) {
++        *var = left;
++        *offset = right->value;
++        return true;
++      }
++      return false;
++    }
++    if (const auto *sub = index.as<tir::SubNode>()) {
++      const auto *left = sub->a.as<tir::VarNode>();
++      const auto *right = sub->b.as<IntImmNode>();
++      if (left != nullptr && right != nullptr) {
++        *var = left;
++        *offset = -right->value;
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // 下标是不是全是整常数（与循环变量无关的取值）。
++  static bool IsConstantIndexAccess(const Array<PrimExpr> &indices) {
++    for (const PrimExpr &index : indices) {
++      if (index.as<IntImmNode>() == nullptr) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  static bool SameConstantIndices(const Array<PrimExpr> &left,
++                                  const Array<PrimExpr> &right) {
++    if (left.size() != right.size()) {
++      return false;
++    }
++    for (size_t i = 0; i < left.size(); ++i) {
++      const auto *a = left[i].as<IntImmNode>();
++      const auto *b = right[i].as<IntImmNode>();
++      if (a == nullptr || b == nullptr || a->value != b->value) {
++        return false;
++      }
++    }
++    return true;
++  }
++
+   bool ExprMatchesVar(const PrimExpr &expr, const tir::Var &var) {
+     const auto *expr_var = expr.as<tir::VarNode>();
+     return expr_var != nullptr && expr_var == var.get();
+@@ -9868,11 +9997,21 @@ private:
+   }
+ 
+   // 逐元素循环嵌套的输出和输入检查，两条匹配路径共用（带 BlockRealize 的原有路径，和下面没有 BlockRealize 的
+-  // T.Parallel 路径）。调用之前 match 的 loops、store、block_vars 已经填好；返回 false 表示不匹配，调用方照原样走循环路径。
+-  // strict_aliasing：输入和输出除了是不同的 Buffer 对象，还要求不是同一块存储（BuffersMayAlias）。
++  // T.Parallel 路径）。调用之前 match 的 loops、store、block_vars 已经填好；返回 false 表示不匹配，
++  // 调用方照原样走循环路径，这个时候还没有发射任何操作。
++  // bare_parallel_nest：没有 BlockRealize 的 T.Parallel 嵌套——只接受纯表达式，
++  //                    输入和输出必须能证明不是同一块存储，输入的布局不能降级时回退而不报错。
++  // 用到了 memref.subview 或常量取值时（不管哪条路径），输入和输出同样必须能证明不是同一块存储：
++  // 常量取值要在循环之前加载，循环里如果写到了它所在的存储，取值就不再是循环不变量；
++  // 子视图与输出重叠时并行迭代会互相干扰。
+   bool CheckElementwiseNestAccesses(ElementwiseLoopNestMatch *match,
+-                                    StructuredExprAnalyzer &analyzer,
+-                                    bool strict_aliasing) {
++                                    bool bare_parallel_nest,
++                                    bool *uses_view_or_scalar = nullptr) {
++    StructuredExprOptions options;
++    options.allow_offset_and_scalar = true;
++    options.pure_expressions_only = bare_parallel_nest;
++    StructuredExprAnalyzer analyzer(match->block_vars, options);
++
+     const tir::Buffer &output_buffer = match->store->buffer;
+     if (!HasLowerableBufferLayout(output_buffer) ||
+         output_buffer->shape.size() != match->loops.size()) {
+@@ -9889,20 +10028,59 @@ private:
+       return false;
+     }
+     match->input_buffers = analyzer.input_buffers();
++    match->scalar_loads = analyzer.scalar_loads();
+ 
++    bool uses_view = !match->scalar_loads.empty();
++    for (const tir::Buffer &input_buffer : match->input_buffers) {
++      bool needs_view = false;
++      if (!ValidateBufferForPattern(
++              input_buffer, analyzer.input_pattern(input_buffer), match->loops,
++              !bare_parallel_nest, &needs_view)) {
++        return false;
++      }
++      uses_view = uses_view || needs_view;
++    }
++    // 输入和输出是不是同一块存储：没有 BlockRealize 的嵌套，或者用到了子视图、常量取值时，看的是存储
++    // （BuffersMayAlias）；其余情况保持原来的做法，只比较 Buffer 对象。
++    const bool prove_no_alias = bare_parallel_nest || uses_view;
+     for (const tir::Buffer &input_buffer : match->input_buffers) {
+       const bool aliases_output =
+-          strict_aliasing ? BuffersMayAlias(input_buffer, output_buffer)
+-                          : input_buffer.get() == output_buffer.get();
++          prove_no_alias ? BuffersMayAlias(input_buffer, output_buffer)
++                         : input_buffer.get() == output_buffer.get();
+       if (aliases_output) {
+         return false;
+       }
+-      if (!ValidateBufferForPattern(input_buffer,
+-                                    analyzer.input_pattern(input_buffer),
+-                                    match->loops)) {
++    }
++    for (const auto &access : match->scalar_loads) {
++      if (BuffersMayAlias(access.first, output_buffer) ||
++          !ValidateConstantAccess(access.first, access.second)) {
++        return false;
++      }
++    }
++    // 要用子视图的输入：它的 memref 类型、子视图的类型现在就得能推断出来，不满足就在这里回退，
++    // 不留到发射了一半的时候。整块访问的输入不需要子视图，和原来的做法一样，这里不做额外的要求
++    // （带动态步长参数的 buffer 推断不出类型，但整块访问时本来就不需要）。
++    for (const tir::Buffer &input_buffer : match->input_buffers) {
++      const StructuredIndexPattern &pattern =
++          analyzer.input_pattern(input_buffer);
++      if (PatternCoversWholeBuffer(pattern, input_buffer, match->loops)) {
++        continue;
++      }
++      std::optional<mlir::Type> type = LookupBufferValueType(input_buffer);
++      if (!type.has_value() ||
++          !InputViewType(mlir::cast<mlir::MemRefType>(*type), pattern,
++                        match->loops).has_value()) {
++        return false;
++      }
++    }
++    for (const auto &access : match->scalar_loads) {
++      if (!LookupBufferValueType(access.first).has_value()) {
+         return false;
+       }
+     }
++    if (uses_view_or_scalar != nullptr) {
++      *uses_view_or_scalar = uses_view;
++    }
+     return true;
+   }
+ 
+@@ -9956,13 +10134,9 @@ private:
+     }
+     match->store = store;
+ 
+-    StructuredExprOptions options;
+-    options.pure_expressions_only = true;
+-    StructuredExprAnalyzer analyzer(match->block_vars, options);
+     // 没有 BlockRealize，就没有 T.reads / T.writes 区域可以参考：输入和输出必须能证明不是同一块存储，
+-    // 表达式必须没有副作用，buffer 的布局不能降级时回退而不报错。
+-    return CheckElementwiseNestAccesses(match, analyzer,
+-                                        /*strict_aliasing=*/true);
++    // 表达式必须没有副作用，输入的布局不能降级时回退而不报错。
++    return CheckElementwiseNestAccesses(match, /*bare_parallel_nest=*/true);
+   }
+ 
+   bool MatchElementwiseLoopNest(const tir::ForNode *outer,
+@@ -10024,12 +10198,10 @@ private:
+       return false;
+     }
+ 
+-    // 带 BlockRealize 的原有路径：输入和输出只比较 Buffer 对象，保持原来的做法。
++    // 带 BlockRealize 的原有路径。不用子视图、不用常量取值的循环，输入和输出只比较 Buffer 对象，保持原来的做法。
+     const tir::Buffer &output_buffer = match->store->buffer;
+     ValidateLowerableBufferLayout(output_buffer);
+-    StructuredExprAnalyzer analyzer(match->block_vars);
+-    return CheckElementwiseNestAccesses(match, analyzer,
+-                                        /*strict_aliasing=*/false);
++    return CheckElementwiseNestAccesses(match, /*bare_parallel_nest=*/false);
+   }
+ 
+   bool MatchReductionLoopNest(const tir::ForNode *outer,
+@@ -10145,10 +10317,107 @@ private:
+     return true;
+   }
+ 
++  // 这个访问是不是整块 buffer：没有偏移，并且每一维都正好是循环的范围。不是的话要发射 memref.subview。
++  // 相等性用成员 analyzer_ 证明，它带着循环变量的绑定信息，与 ValidateBufferForPattern 是同一个分析器：
++  // 另建一个分析器时，带动态步长参数的用例证明不了相等，原来能结构化的循环会被误判成要建子视图。
++  bool PatternCoversWholeBuffer(const StructuredIndexPattern &pattern,
++                                const tir::Buffer &buffer,
++                                llvm::ArrayRef<const tir::ForNode *> loops) {
++    if (!pattern.offsets.empty()) {
++      return false;
++    }
++    for (size_t i = 0; i < pattern.dims.size(); ++i) {
++      if (!analyzer_.CanProveEqual(buffer->shape[i],
++                                   loops[pattern.dims[i]]->extent)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  // LookupBufferValue() 会返回的值的类型，但不创建任何操作（类型不一致时它会创建别名视图）。
++  // 推断不出来（没有绑定、不是 ranked memref、或者 buffer 带动态的步长或偏移）时返回 nullopt。
++  std::optional<mlir::Type> LookupBufferValueType(const tir::Buffer &buffer) {
++    const Object *keys[2] = {buffer.get(), buffer->data.get()};
++    for (const Object *key : keys) {
++      auto it = buffer_values_.find(key);
++      if (it == buffer_values_.end()) {
++        continue;
++      }
++      mlir::Type type = it->second.getType();
++      auto memref_type = mlir::dyn_cast<mlir::MemRefType>(type);
++      if (memref_type == nullptr) {
++        return std::nullopt;
++      }
++      bool static_layout = buffer->elem_offset.defined()
++                               ? buffer->elem_offset.as<IntImmNode>() != nullptr
++                               : true;
++      for (const PrimExpr &stride : buffer->strides) {
++        static_layout = static_layout && stride.as<IntImmNode>() != nullptr;
++      }
++      if (!static_layout) {
++        return std::nullopt;
++      }
++      mlir::MemRefType expected_type = LowerBufferMemRefType(buffer);
++      if (memref_type.getElementType() == expected_type.getElementType() &&
++          type != expected_type) {
++        if (IsPreboundThreadLocalBlockBuffer(buffer)) {
++          return type;
++        }
++        // 与 CreateBufferAliasView() 相同的判断：形状相同的紧凑视图直接用原来的值。
++        if (buffer->strides.empty() && tir::is_zero(buffer->elem_offset) &&
++            memref_type.getShape() == expected_type.getShape()) {
++          return type;
++        }
++        return expected_type;
++      }
++      return type;
++    }
++    return std::nullopt;
++  }
++
++  // 一次输入访问对应的 memref.subview 的偏移、大小、步长。大小取循环的范围（必须是正的整数常量），
++  // 偏移是这个访问的常量偏移，步长是 1：子视图里相邻的元素在源 memref 里也相邻，源 memref 自己的步长和偏移
++  // 由 inferResultType 保留在结果类型的布局里。
++  bool InputViewOperands(const StructuredIndexPattern &pattern,
++                         llvm::ArrayRef<const tir::ForNode *> loops,
++                         llvm::SmallVector<mlir::OpFoldResult, 4> *offsets,
++                         llvm::SmallVector<mlir::OpFoldResult, 4> *sizes,
++                         llvm::SmallVector<mlir::OpFoldResult, 4> *strides) {
++    for (size_t i = 0; i < pattern.dims.size(); ++i) {
++      const auto *extent = loops[pattern.dims[i]]->extent.as<IntImmNode>();
++      if (extent == nullptr || extent->value <= 0) {
++        return false;
++      }
++      offsets->push_back(builder_.getIndexAttr(
++          i < pattern.offsets.size() ? pattern.offsets[i] : 0));
++      sizes->push_back(builder_.getIndexAttr(extent->value));
++      strides->push_back(builder_.getIndexAttr(1));
++    }
++    return true;
++  }
++
++  // 一次输入访问的子视图的结果类型；推断不出来时返回 nullopt。不发射。
++  std::optional<mlir::MemRefType> InputViewType(
++      mlir::MemRefType source_type, const StructuredIndexPattern &pattern,
++      llvm::ArrayRef<const tir::ForNode *> loops) {
++    llvm::SmallVector<mlir::OpFoldResult, 4> offsets, sizes, strides;
++    if (!InputViewOperands(pattern, loops, &offsets, &sizes, &strides)) {
++      return std::nullopt;
++    }
++    mlir::MemRefType result_type = mlir::memref::SubViewOp::inferResultType(
++        source_type, offsets, sizes, strides);
++    if (!result_type) {
++      return std::nullopt;
++    }
++    return result_type;
++  }
++
+   bool ValidateBufferForPattern(const tir::Buffer &buffer,
+                                 const StructuredIndexPattern &pattern,
+                                 llvm::ArrayRef<const tir::ForNode *> loops,
+-                                bool report_layout_errors = true) {
++                                bool report_layout_errors = true,
++                                bool *needs_view = nullptr) {
+     if (!HasLowerableBufferLayout(buffer)) {
+       if (report_layout_errors) {
+         ValidateLowerableBufferLayout(buffer);   // 原来的做法：报错
+@@ -10159,9 +10428,51 @@ private:
+       return false;
+     }
+     for (size_t i = 0; i < pattern.dims.size(); ++i) {
+-      if (pattern.dims[i] >= loops.size() ||
+-          !analyzer_.CanProveEqual(buffer->shape[i],
+-                                   loops[pattern.dims[i]]->extent)) {
++      if (pattern.dims[i] >= loops.size()) {
++        return false;
++      }
++      if (needs_view == nullptr) {
++        // 原来的做法（归约循环）：buffer 的每一维必须正好等于循环的范围。
++        if (!analyzer_.CanProveEqual(buffer->shape[i],
++                                     loops[pattern.dims[i]]->extent)) {
++          return false;
++        }
++        continue;
++      }
++      // 逐元素循环：被访问的是 buffer 第 i 维里的 [offset, offset + extent)，必须落在 [0, shape) 里，
++      // 证明不了就不匹配。循环的范围还得是正的整数常量（subview 的大小要是静态的；范围是 0 的循环不值得结构化）。
++      const int64_t offset =
++          i < pattern.offsets.size() ? pattern.offsets[i] : 0;
++      const auto *extent = loops[pattern.dims[i]]->extent.as<IntImmNode>();
++      if (offset < 0 || extent == nullptr || extent->value <= 0) {
++        return false;
++      }
++      PrimExpr upper = tir::Add(
++          tir::Cast(buffer->shape[i].dtype(), loops[pattern.dims[i]]->extent),
++          tir::make_const(buffer->shape[i].dtype(), offset));
++      if (!analyzer_.CanProve(tir::LE(upper, buffer->shape[i]))) {
++        return false;
++      }
++    }
++    if (needs_view != nullptr) {
++      *needs_view = !PatternCoversWholeBuffer(pattern, buffer, loops);
++    }
++    return true;
++  }
++
++  // 只读的常量取值的每个下标都在 buffer 的对应维里：0 <= 下标 < 形状，证明不了就不匹配。
++  bool ValidateConstantAccess(const tir::Buffer &buffer,
++                              const Array<PrimExpr> &indices) {
++    if (!HasLowerableBufferLayout(buffer) ||
++        indices.size() != buffer->shape.size()) {
++      return false;
++    }
++    for (size_t i = 0; i < indices.size(); ++i) {
++      const auto *index = indices[i].as<IntImmNode>();
++      if (index == nullptr || index->value < 0 ||
++          !analyzer_.CanProve(
++              tir::LT(tir::make_const(buffer->shape[i].dtype(), index->value),
++                      buffer->shape[i]))) {
+         return false;
+       }
+     }
+@@ -10303,27 +10614,99 @@ private:
+       return false;
+     }
+ 
+-    llvm::SmallVector<mlir::Value, 4> input_values;
+-    input_values.reserve(match.input_buffers.size());
+-    llvm::SmallVector<StructuredIndexPattern, 4> input_patterns;
+-    input_patterns.reserve(match.input_buffers.size());
+-    StructuredExprAnalyzer analyzer(match.block_vars);
++    // 分析时的选项与匹配时相同。
++    StructuredExprOptions options;
++    options.allow_offset_and_scalar = true;
++    options.pure_expressions_only = match.block_realize == nullptr;
++    StructuredExprAnalyzer analyzer(match.block_vars, options);
+     ICHECK(analyzer.Analyze(match.store->value));
++
++    // 第一步，只计算、不发射：每个数组输入用的是原来的 memref 还是一个子视图，子视图的类型能不能推断出来；
++    // 每个常量取值的 buffer 是什么类型。任何一步不行就在这里返回 false，调用方照原样走循环路径，
++    // 不会留下半个 linalg.generic 或者孤立的 load / subview。
++    struct InputView {
++      mlir::MemRefType source_type;
++      bool needs_view;
++      mlir::MemRefType view_type;
++    };
++    llvm::SmallVector<InputView, 4> input_views;
++    input_views.reserve(match.input_buffers.size());
+     for (const tir::Buffer &input_buffer : match.input_buffers) {
+-      input_values.push_back(LookupBufferValue(input_buffer));
+-      input_patterns.push_back(analyzer.input_pattern(input_buffer));
++      const StructuredIndexPattern &pattern =
++          analyzer.input_pattern(input_buffer);
++      InputView view{nullptr, false, nullptr};
++      if (!PatternCoversWholeBuffer(pattern, input_buffer, match.loops)) {
++        std::optional<mlir::Type> source_type =
++            LookupBufferValueType(input_buffer);
++        if (!source_type.has_value()) {
++          return false;
++        }
++        std::optional<mlir::MemRefType> view_type = InputViewType(
++            mlir::cast<mlir::MemRefType>(*source_type), pattern, match.loops);
++        if (!view_type.has_value()) {
++          return false;
++        }
++        view.source_type = mlir::cast<mlir::MemRefType>(*source_type);
++        view.needs_view = true;
++        view.view_type = *view_type;
++      }
++      input_views.push_back(view);
++    }
++    for (const auto &access : match.scalar_loads) {
++      if (!LookupBufferValueType(access.first).has_value()) {
++        return false;
++      }
+     }
+ 
+-    mlir::Value output_value = LookupBufferValue(match.store->buffer);
++    // 第二步，发射。从这里往后没有会失败的路径。
+     size_t rank = match.loops.size();
+-    mlir::AffineMap identity_map =
+-        mlir::AffineMap::getMultiDimIdentityMap(rank, &context_);
++    llvm::SmallVector<mlir::Value, 4> input_values;
+     llvm::SmallVector<mlir::AffineMap, 4> indexing_maps;
+-    indexing_maps.reserve(match.input_buffers.size() + 1);
+-    for (const StructuredIndexPattern &pattern : input_patterns) {
++    llvm::SmallVector<mlir::Type, 4> input_element_types;
++    for (size_t i = 0; i < match.input_buffers.size(); ++i) {
++      const StructuredIndexPattern &pattern =
++          analyzer.input_pattern(match.input_buffers[i]);
++      mlir::Value value = LookupBufferValue(match.input_buffers[i]);
++      if (input_views[i].needs_view) {
++        // 被访问的是 buffer 里的 [offset, offset + extent)：先切出这个子视图，
++        // region 里按下标 (循环变量) 访问它。
++        // 子视图保留源 memref 的步长和偏移（inferResultType 的结果里带着）。
++        llvm::SmallVector<mlir::OpFoldResult, 4> offsets, sizes, strides;
++        ICHECK(InputViewOperands(pattern, match.loops, &offsets, &sizes,
++                                 &strides))
++            << "Unreachable: ValidateBufferForPattern already required a "
++               "positive constant loop extent";
++        value = builder_
++                    .create<mlir::memref::SubViewOp>(
++                        loc_, input_views[i].view_type, value, offsets, sizes,
++                        strides)
++                    .getResult();
++      }
++      input_values.push_back(value);
+       indexing_maps.push_back(PatternMap(rank, pattern));
++      input_element_types.push_back(
++          LowerScalarType(match.input_buffers[i]->dtype));
+     }
+-    indexing_maps.push_back(identity_map);
++    // 只读的常量取值：在循环所在的位置（它支配整个循环，而且只在循环会执行到的地方）各加载一次，
++    // 作为标量输入交给 linalg.generic：它的 indexing map 是空的（与任何迭代维都无关）。
++    for (const auto &access : match.scalar_loads) {
++      llvm::SmallVector<mlir::Value, 4> indices;
++      for (const PrimExpr &index : access.second) {
++        indices.push_back(ConstantIntLike(
++            index.as<IntImmNode>()->value, builder_.getIndexType()));
++      }
++      input_values.push_back(builder_.create<mlir::memref::LoadOp>(
++                                 loc_, LookupBufferValue(access.first), indices)
++                                 .getResult());
++      indexing_maps.push_back(mlir::AffineMap::get(
++          static_cast<unsigned>(rank), 0, llvm::ArrayRef<mlir::AffineExpr>(),
++          &context_));
++      input_element_types.push_back(LowerScalarType(access.first->dtype));
++    }
++
++    mlir::Value output_value = LookupBufferValue(match.store->buffer);
++    indexing_maps.push_back(
++        mlir::AffineMap::getMultiDimIdentityMap(rank, &context_));
+     llvm::SmallVector<mlir::utils::IteratorType, 4> iterator_types(
+         rank, mlir::utils::IteratorType::parallel);
+ 
+@@ -10333,8 +10716,8 @@ private:
+ 
+     mlir::Block *body = new mlir::Block();
+     generic.getRegion().push_back(body);
+-    for (const tir::Buffer &input_buffer : match.input_buffers) {
+-      body->addArgument(LowerScalarType(input_buffer->dtype), loc_);
++    for (mlir::Type type : input_element_types) {
++      body->addArgument(type, loc_);
+     }
+     body->addArgument(LowerScalarType(match.store->buffer->dtype), loc_);
+ 
+@@ -10347,11 +10730,18 @@ private:
+       element_patterns.reserve(match.input_buffers.size());
+       for (size_t i = 0; i < match.input_buffers.size(); ++i) {
+         element_args.push_back(body->getArgument(i));
+-        element_patterns.push_back(input_patterns[i]);
++        element_patterns.push_back(
++            analyzer.input_pattern(match.input_buffers[i]));
++      }
++      llvm::SmallVector<mlir::Value, 4> scalar_args;
++      for (size_t i = 0; i < match.scalar_loads.size(); ++i) {
++        scalar_args.push_back(
++            body->getArgument(match.input_buffers.size() + i));
+       }
+       StructuredRegionExprLowerer lowerer(this, match.block_vars,
+                                           match.input_buffers, element_args,
+-                                          element_patterns);
++                                          element_patterns,
++                                          match.scalar_loads, scalar_args);
+       mlir::Value result = lowerer.Lower(match.store->value);
+       result = CastValue(result, match.store->value.dtype(),
+                          match.store->buffer->dtype);
+diff --git a/testing/python/riscv/codegen_ops/test_offset_and_scalar_ops.py b/testing/python/riscv/codegen_ops/test_offset_and_scalar_ops.py
+new file mode 100644
+index 00000000..b0b14ea6
+--- /dev/null
++++ b/testing/python/riscv/codegen_ops/test_offset_and_scalar_ops.py
+@@ -0,0 +1,229 @@
++"""Constant-offset indices, read-only constant-index loads, and accesses narrower than the input.
++
++In an elementwise loop nest (with or without a T.block) an input access whose index in every dimension
++is either a loop variable or a loop variable plus a constant integer is lowered as follows:
++
++- the access covers the box [offset, offset + extent) of the input; it is proven to lie inside the input
++  (and the loop extents are positive integer constants), then a memref.subview with that offset, the
++  loop extent as size and unit strides is emitted, and the linalg.generic indexes it by the loop
++  variables. The subview keeps the strides of the source memref in its result type.
++- an access whose indices are all constants does not depend on the iteration. It is loaded once,
++  before the loop, and passed to the linalg.generic as a scalar input whose indexing map is empty.
++
++When the range cannot be proven, the input aliases the output, or one buffer is accessed in two
++different ways, the loop keeps its ordinary lowering and nothing is emitted for it.
++
++No `from __future__ import annotations` here: T.prim_func re-parses the signature from the source, and with
++deferred annotations it cannot see the local variable that stands for a symbolic dimension.
++"""
++
++import re
++
++import pytest
++
++from harness import T, assert_contains_all, lower_source_to_mlir, lower_tilelang_prim_to_mlir
++
++SERIAL_BLOCK = """
++# from tvm.script import tir as T
++@T.prim_func
++def {symbol}({params}):
++    for i in T.serial(4):
++        for j in T.serial(4):
++            with T.block("ew"):
++                vi, vj = T.axis.spatial(4, i), T.axis.spatial(4, j)
++                {body}
++"""
++
++ID_2D = "#map = affine_map<(d0, d1) -> (d0, d1)>"
++COL_BCAST = "#map1 = affine_map<(d0, d1) -> (d1)>"
++SCALAR_MAP = "#map2 = affine_map<(d0, d1) -> ()>"
++PARALLEL_2D = 'iterator_types = ["parallel", "parallel"]'
++
++
++def _lower_block(symbol, params, body, name):
++    source = SERIAL_BLOCK.format(symbol=symbol, params=params, body=body)
++    return lower_source_to_mlir(source, symbol, name)
++
++
++def _lower_tilelang(func, symbol, name):
++    return lower_tilelang_prim_to_mlir(func, symbol, name)
++
++
++# ------------------------------------------------------------------------------ structured
++
++def test_constant_offset_becomes_a_subview():
++    source = _lower_block(
++        "offset_add",
++        'A: T.Buffer((4, 8), "int32"), B: T.Buffer((8,), "int32"), C: T.Buffer((4, 4), "int32")',
++        "C[vi, vj] = A[vi, vj + 4] + B[vj + 4]",
++        "tl002/offset_add",
++    )
++
++    assert_contains_all(
++        source,
++        (
++            ID_2D,
++            COL_BCAST,
++            "indexing_maps = [#map, #map1, #map]",
++            PARALLEL_2D,
++            # Column 4..8 of A, rows 0..4; the result type keeps A's row stride of 8 and carries the offset.
++            "memref.subview %arg0[0, 4] [4, 4] [1, 1] : memref<4x8xi32> to memref<4x4xi32, strided<[8, 1], offset: 4>>",
++            "memref.subview %arg1[4] [4] [1] : memref<8xi32> to memref<4xi32, strided<[1], offset: 4>>",
++            "outs(%arg2 : memref<4x4xi32>)",
++        ),
++    )
++    # Both operands of the generic are the subviews; the body adds the two inputs.
++    operands = r"ins\(%\w+, %\w+ : memref<4x4xi32, strided<\[8, 1\], offset: 4>>, memref<4xi32, strided<\[1\], offset: 4>>\)"
++    assert re.search(operands, source), source
++    assert re.search(r"arith\.addi %in(?:_\d+)?, %in_\d+ : i32", source), source
++    assert source.count("linalg.generic") == 1
++    assert "memref.load" not in source and "memref.store" not in source
++
++
++def test_access_narrower_than_the_input_becomes_a_subview():
++    # A has 8 columns but only columns 0..4 are read: the access is still a box inside the input.
++    source = _lower_block(
++        "narrow_access",
++        'A: T.Buffer((4, 8), "int32"), B: T.Buffer((4,), "int32"), C: T.Buffer((4, 4), "int32")',
++        "C[vi, vj] = A[vi, vj] + B[vj]",
++        "tl002/narrow_access",
++    )
++
++    assert_contains_all(
++        source,
++        (
++            ID_2D,
++            COL_BCAST,
++            "memref.subview %arg0[0, 0] [4, 4] [1, 1] : memref<4x8xi32> to memref<4x4xi32, strided<[8, 1]>>",
++            "outs(%arg2 : memref<4x4xi32>)",
++        ),
++    )
++    assert source.count("linalg.generic") == 1
++
++
++def test_constant_index_load_is_a_scalar_input_loaded_once():
++    source = _lower_block(
++        "const_mul_add",
++        'A: T.Buffer((4, 4), "int32"), S: T.Buffer((3,), "int32"), B: T.Buffer((4,), "int32"), C: T.Buffer((4, 4), "int32")',
++        "C[vi, vj] = A[vi, vj] * S[0] + B[vj]",
++        "tl002/const_mul_add",
++    )
++
++    assert_contains_all(
++        source,
++        (
++            ID_2D,
++            COL_BCAST,
++            SCALAR_MAP,
++            "indexing_maps = [#map, #map1, #map2, #map]",
++            PARALLEL_2D,
++            "outs(%arg3 : memref<4x4xi32>)",
++        ),
++    )
++    # Exactly one load, of S[0], and it comes before the linalg.generic that consumes it.
++    loads = list(re.finditer(r"(%\w+) = memref\.load %arg1\[%\w+\] : memref<3xi32>", source))
++    assert len(loads) == 1, source
++    scalar = loads[0].group(1)
++    assert loads[0].start() < source.index("linalg.generic"), source
++    assert f"ins(%arg0, %arg2, {scalar} : memref<4x4xi32>, memref<4xi32>, i32)" in source, source
++    # The region takes the scalar as its third argument and multiplies by it, then adds the bias.
++    assert re.search(r"\^bb0\(%in: i32, %in_\d+: i32, %in_\d+: i32, %out: i32\)", source), source
++    assert re.search(r"%\w+ = arith\.muli %in, %in_\d+ : i32", source), source
++    assert re.search(r"%\w+ = arith\.addi %\w+, %in_\d+ : i32", source), source
++    assert source.count("linalg.generic") == 1
++    assert "memref.subview" not in source and "memref.store" not in source
++
++
++def test_bare_parallel_offset_broadcast_and_scalar():
++    @T.prim_func
++    def bare_parallel(
++        x: T.Tensor((8, 24), "float32"),
++        scale: T.Tensor((3,), "float32"),
++        bias: T.Tensor((24,), "float32"),
++        out: T.Tensor((8, 16), "float32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(8, 16):
++                out[i, j] = x[i, j + 8] * scale[2] + bias[j + 8]
++
++    source = _lower_tilelang(bare_parallel, "bare_parallel", "tl002/bare_parallel")
++
++    assert_contains_all(
++        source,
++        (
++            ID_2D,
++            COL_BCAST,
++            SCALAR_MAP,
++            "indexing_maps = [#map, #map1, #map2, #map]",
++            PARALLEL_2D,
++            "memref.subview %arg0[0, 8] [8, 16] [1, 1] : memref<8x24xf32> to memref<8x16xf32, strided<[24, 1], offset: 8>>",
++            "memref.subview %arg2[8] [16] [1] : memref<24xf32> to memref<16xf32, strided<[1], offset: 8>>",
++            "outs(%arg3 : memref<8x16xf32>)",
++        ),
++    )
++    loads = list(re.finditer(r"(%\w+) = memref\.load %arg1\[%\w+\] : memref<3xf32>", source))
++    assert len(loads) == 1, source
++    scalar = loads[0].group(1)
++    operands = rf"ins\(%\w+, %\w+, {scalar} : memref<8x16xf32, strided<\[24, 1\], offset: 8>>"
++    operands += rf", memref<16xf32, strided<\[1\], offset: 8>>, f32\)"
++    assert re.search(operands, source), source
++    # The multiply comes first and the add second: the order of the floating-point operations is kept.
++    assert re.search(r"%\w+ = arith\.mulf %in, %in_\d+ : f32", source), source
++    assert re.search(r"%\w+ = arith\.addf %\w+, %in_\d+ : f32", source), source
++    assert source.count("linalg.generic") == 1
++    assert "scf.parallel" not in source
++
++
++# ------------------------------------------------------------------------------ not structured
++
++NOT_STRUCTURED = (
++    ("offset_out_of_range", 'A: T.Buffer((4, 8), "int32"), B: T.Buffer((4,), "int32"), C: T.Buffer((4, 4), "int32")',
++     "C[vi, vj] = A[vi, vj + 5] + B[vj]"),                           # columns 5..9 of a width-8 input
++    ("negative_offset", 'A: T.Buffer((4, 8), "int32"), B: T.Buffer((4,), "int32"), C: T.Buffer((4, 4), "int32")',
++     "C[vi, vj] = A[vi, vj - 1] + B[vj]"),                           # column -1 for vj = 0
++    ("constant_index_out_of_range",
++     'A: T.Buffer((4, 4), "int32"), S: T.Buffer((3,), "int32"), B: T.Buffer((4,), "int32"), C: T.Buffer((4, 4), "int32")',
++     "C[vi, vj] = A[vi, vj] * S[3] + B[vj]"),                        # S[3] on a length-3 input
++    ("constant_load_reads_the_output", 'A: T.Buffer((4, 4), "int32"), C: T.Buffer((4, 4), "int32")',
++     "C[vi, vj] = A[vi, vj] * C[0, 0]"),                             # the scalar comes from the buffer being written
++    ("one_buffer_two_accesses", 'A: T.Buffer((4, 8), "int32"), C: T.Buffer((4, 4), "int32")',
++     "C[vi, vj] = A[vi, vj] + A[vi, vj + 4]"),                       # A[i, j] and A[i, j + 4]
++    ("scaled_index", 'A: T.Buffer((4, 8), "int32"), C: T.Buffer((4, 4), "int32")',
++     "C[vi, vj] = A[vi, vj * 2]"),                                   # a stride, not an offset
++)
++
++
++@pytest.mark.parametrize("name,params,body", NOT_STRUCTURED, ids=[name for name, _, _ in NOT_STRUCTURED])
++def test_unprovable_or_unsafe_access_keeps_the_loop(name, params, body):
++    source = _lower_block(name, params, body, f"tl002/{name}")
++
++    # Nothing is emitted for the access: no generic, no subview and no scalar load are left behind.
++    assert "linalg.generic" not in source, source
++    assert "memref.subview" not in source, source
++    # (array loads with loop-variable indices are expected here; a load with a constant index is not)
++    assert re.search(r"memref\.load %arg\d+\[%c\d+\]", source) is None, source
++    assert "scf.for" in source and "memref.store" in source
++
++
++def _symbolic_width_kernel():
++    n = T.dynamic("n")
++
++    @T.prim_func
++    def symbolic_width(
++        A: T.Tensor((4, n), "int32"),
++        B: T.Tensor((4,), "int32"),
++        C: T.Tensor((4, 4), "int32"),
++    ):
++        with T.Kernel(1, threads=1) as _:
++            for i, j in T.Parallel(4, 4):
++                C[i, j] = A[i, j + 5] + B[j]
++
++    return symbolic_width
++
++
++def test_symbolic_input_width_cannot_be_proven():
++    source = _lower_tilelang(_symbolic_width_kernel(), "symbolic_width", "tl002/symbolic_width")
++
++    assert "linalg.generic" not in source, source
++    assert "memref.subview" not in source, source
++    assert "scf.parallel" in source
+-- 
+2.43.0
+

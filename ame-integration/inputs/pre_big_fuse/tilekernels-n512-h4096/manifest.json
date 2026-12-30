@@ -1,0 +1,83 @@
+{
+  "op": "pre_big_fuse",
+  "name": "tilekernels-n512-h4096",
+  "tokens": 512,
+  "bucket": "tilekernels",
+  "hidden": 4096,
+  "splits": 16,
+  "scalars": {
+    "rms_eps": 1e-06,
+    "mhc_pre_eps": 1e-06,
+    "mhc_sinkhorn_eps": 1e-06,
+    "mhc_post_mult_value": 1,
+    "sinkhorn_repeat": 10
+  },
+  "source": {
+    "workbook_sheet": "benchmark_mapping",
+    "workbook_row": 12,
+    "repository": "https://github.com/deepseek-ai/TileKernels",
+    "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+    "file": "tests/mhc/test_pre_big_fuse.py",
+    "test": "test_mhc_pre_big_fuse_fwd_benchmark",
+    "shape": {
+      "n0": 1,
+      "n1": 512,
+      "mhc_mult": 4,
+      "hidden_size": 4096,
+      "n_splits": 16
+    },
+    "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+  },
+  "seed": 2220080725156403284,
+  "root_seed": 20261202,
+  "tensors": {
+    "gemm_out_mul": {
+      "shape": [
+        16,
+        512,
+        24
+      ],
+      "dtype": "f32",
+      "bytes": 786432,
+      "sha256": "fd47b48bbe19859841f6dcd643ccdda7ea8cd51059dc5775d4016085fe8199f9"
+    },
+    "gemm_out_sqrsum": {
+      "shape": [
+        16,
+        512
+      ],
+      "dtype": "f32",
+      "bytes": 32768,
+      "sha256": "aaf909ce818f7bed3477311e03a0913a365041454428c5c5d8587fe094aaba87"
+    },
+    "residual": {
+      "shape": [
+        512,
+        4,
+        4096
+      ],
+      "dtype": "bf16",
+      "bytes": 16777216,
+      "sha256": "58af011e6daf81fa3a72b5fc02fa1ba46af58dbbb105b7dcb5aa818566d29552"
+    },
+    "mhc_scale": {
+      "shape": [
+        3
+      ],
+      "dtype": "f32",
+      "bytes": 12,
+      "sha256": "38c86d5cb6658f10998553782b7197666940702fd879bdb07e446dcd3fe85b5f"
+    },
+    "mhc_base": {
+      "shape": [
+        24
+      ],
+      "dtype": "f32",
+      "bytes": 96,
+      "sha256": "7f3f8b79a574b91175802c99cad10d25a178d26ebf38c264f9a3a787b52f89f3"
+    }
+  },
+  "numpy_version": "2.3.5",
+  "byte_order": "little",
+  "layout": "C"
+}

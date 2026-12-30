@@ -1,0 +1,56 @@
+{
+  "op": "pre_split_mixes",
+  "name": "tilekernels-n512",
+  "tokens": 512,
+  "bucket": "tilekernels",
+  "scalars": {
+    "mhc_pre_eps": 0.01,
+    "mhc_post_mult_value": 2
+  },
+  "source": {
+    "workbook_sheet": "benchmark_mapping",
+    "workbook_row": 13,
+    "repository": "https://github.com/deepseek-ai/TileKernels",
+    "commit": "c1cf914a82e6901c679445f872051ce44ac2cc63",
+    "file": "tests/mhc/test_pre_split_mixes.py",
+    "test": "test_pre_split_mixes_fwd_benchmark",
+    "shape": {
+      "n0": 1,
+      "n1": 512,
+      "mhc_mult": 4
+    },
+    "values": "Seeded CPU NumPy reproduction of the upstream synthetic normal distribution and preprocessing"
+  },
+  "seed": 17657391438788169638,
+  "root_seed": 20261202,
+  "tensors": {
+    "input_mixes": {
+      "shape": [
+        512,
+        24
+      ],
+      "dtype": "f32",
+      "bytes": 49152,
+      "sha256": "16b838bf200cded977a0594249b58759271b250366061da23c5838c1f86b56b0"
+    },
+    "mhc_scale": {
+      "shape": [
+        3
+      ],
+      "dtype": "f32",
+      "bytes": 12,
+      "sha256": "f8078857115b88bf45a78d574669d537cd8f03e541b0fe27636cbae7c95c8c30"
+    },
+    "mhc_base": {
+      "shape": [
+        24
+      ],
+      "dtype": "f32",
+      "bytes": 96,
+      "sha256": "33eb8710f8251572f321d88bd0782f3f3b5bcf8553f184f54fdba64cf6e40ce1"
+    }
+  },
+  "numpy_version": "2.3.5",
+  "byte_order": "little",
+  "layout": "C"
+}
