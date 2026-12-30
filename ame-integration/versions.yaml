@@ -201,6 +201,6 @@
     },
     "scope": "BUDDY-002 pre_split_mixes N512 kernel ROI only; no simulator, config scripts, patch or raw trace redistributed"
   },
-  "submodule_note": "files/content_sha256 是归档实验所用那份检出内容的指纹（普通文件与符号链接的模式、摘要、相对路径，按路径排序后逐行 SHA256），用于没有做 git 检出的目录副本；它与固定提交的对应关系来自当时的上游检出记录，本轮没有联网重新核对该提交。git 检出的子模块按 HEAD == commit 核对。",
+  "submodule_note": "files/content_sha256 是归档实验所用那份目录副本的内容指纹（普通文件与符号链接的摘要、相对路径，按路径排序后逐行 SHA256），用于没有做 git 检出的目录副本（build.py 的 content 状态）。2026-12-30 用公开上游的固定提交重新核对：TileKernels 的内容相同；tvm 的文件清单一一对应，但有 54 个文件只差换行符（归档副本 LF、提交 CRLF），都与编译无关。git 检出的子模块按 HEAD == commit 核对（git 状态），这是推荐方式。",
   "release_plan": "B：本仓库不含 TileLang-RISCV 源码和 Git 历史，只含三个补丁、恢复脚本和集成内容；cuda.h 等上游文件由同事直接从上游公开仓库取得。"
 }

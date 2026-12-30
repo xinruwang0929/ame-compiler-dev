@@ -1,6 +1,6 @@
 # 发布记录与检查单
 
-**仓库：https://github.com/xinruwang0929/ame-compiler-dev ，Public，默认分支 `main`。** 本仓库只含本人原创的内容：三个补丁、恢复脚本和集成内容，不含 TileLang-RISCV 的源码和 Git 历史。发布方式为方案 B（上游固定基线 + 补丁），见 [RELEASE-PLANS.md](RELEASE-PLANS.md)。
+**已发布：https://github.com/xinruwang0929/ame-compiler-dev ，Public，默认分支 `main`，首次正式提交 `cc4b6fc382ad144c0d27dd30366e3641499d3702`（2026-12-30）。验证结果见 [VALIDATION.md](VALIDATION.md) 第 10 节。** 本仓库只含本人原创的内容：三个补丁、恢复脚本和集成内容，不含 TileLang-RISCV 的源码和 Git 历史。发布方式为方案 B（上游固定基线 + 补丁），见 [RELEASE-PLANS.md](RELEASE-PLANS.md)。
 
 ## 1. 公开发布前的检查（2026-12-30）
 

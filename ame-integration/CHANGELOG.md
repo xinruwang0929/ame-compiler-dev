@@ -12,3 +12,4 @@
   - 在本机完成第二层验证：独立构建前端并重新编译两个算子，结果见 [docs/VALIDATION.md](docs/VALIDATION.md)。没有运行 gem5，没有提交或推送。
 - 第四轮（2026-12-30，方案 B 发布目录，未提交）：仓库所有者决定采用方案 B。在 `~/ame-compiler-dev-publish` 建立全新的 Git 仓库，逐字节复制方案 A 副本的 46 个集成文件；`bootstrap-upstream.py` 默认以记录的提交者身份和 `--keep-non-patch` 应用补丁，恢复出的三个提交与原始提交哈希相同，并增加 `--submodules`、`--own-identity`；`build.py` 改为必须用 `AME_TILELANG_SRC` 指向恢复出的源码；文档改为方案 B 的说明，新增根 README 和使用范围声明。在隔离目录里完成了源码恢复验证，见 [docs/VALIDATION.md](docs/VALIDATION.md) 第 9 节。没有重新构建、没有仿真、没有提交或推送。
 - 第五轮（2026-12-30，公开发布）：仓库所有者决定改为 Public 公有仓库发布，任何人可下载、编译、运行和测试，用于技术学习和性能比较。新增根目录 `LICENSE`（本人原创内容的使用许可，不是开源许可证）和 `THIRD-PARTY-NOTICES.md`；根 README 按公开使用重写（15 节和英文简介），其它文档里“仅限受邀协作者”的说法相应更新。
+- 公开发布（2026-12-30）：首次正式提交 `cc4b6fc3…` 推送到 https://github.com/xinruwang0929/ame-compiler-dev 的 `main`；匿名 HTTPS 克隆、公开上游恢复和 `--submodules` 子模块检出均已验证，随后补充验证记录。

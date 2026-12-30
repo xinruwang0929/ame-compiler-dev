@@ -140,3 +140,24 @@ NVIDIA `cuda.h` 在构建中的角色：651 个目标文件里有 **29 个**包�
 - 脚本经 GitHub 地址的完整克隆和检出（需要下载约 19 MB 的历史和 21.5 MB 的源码，本机访问 GitHub 很慢）；其中克隆之后的三步与 9.2 相同。
 - `--submodules` 的联网检出；`--own-identity` 模式；脚本改动后的 `--no-commit` 模式。
 - 在恢复出的源码树上重新构建前端：它的 tree 哈希与第 3 节构建所用的源码树相同，本轮按要求没有重做。
+
+## 10. 公开发布验证（2026-12-30）
+
+发布仓库 https://github.com/xinruwang0929/ame-compiler-dev （Public，默认分支 `main`），发布目录 `~/ame-compiler-dev-publish`。
+
+| 步骤 | 结果 |
+|---|---|
+| 公开发布前的检查 | 50 个待发布文件：没有 Token、私钥、凭据、个人真实邮箱、个人主目录路径、内部地址；没有 `cuda.h`、上游 Git 对象、恢复出的源码、二进制或嵌套仓库 |
+| 本地提交 | `cc4b6fc382ad144c0d27dd30366e3641499d3702`，50 个文件（551,749 B），提交者为仓库所有者的 GitHub noreply 身份，只写在仓库的本地配置里 |
+| 创建仓库并推送 | `gh repo create … --public`（不初始化 README、许可证、`.gitignore`）；推送 `main` 后远程读回的提交哈希与本地相同 |
+| GitHub 上的内容 | 默认分支 `main`，可见性 PUBLIC；`main` 上的 50 个文件与本地提交的路径清单相同，没有 gitlink；三个补丁经匿名下载后 SHA-256 与本地相同；GitHub 识别到 `README.md`（blob 哈希与本地相同）和自定义 `LICENSE`（显示为 Other） |
+| 匿名克隆 | 在全新的临时目录里，禁用凭据帮助程序、清空全局和系统 git 配置、不指向任何 gh 配置，用 `git clone https://github.com/xinruwang0929/ame-compiler-dev.git` 克隆成功：同一个提交，50 个文件。另一个不经代理的匿名 API 请求也报告 `visibility=public` |
+| 公开上游恢复 | 在匿名克隆出来的工程里执行 `bootstrap-upstream.py --dest … --submodules`（默认上游地址），退出码 0，用时 228 秒：`tl003` = `07397f10d96685fac3f2f7b1ae95e8472b155ce1`，tree `edb23546…`，分支和标签与第 9 节相同 |
+| 子模块 | `3rdparty/tvm` 检出在 `882a7748…`、`3rdparty/TileKernels` 检出在 `36d9e45d…`，`build.py doctor` 对两者报告 `git`；TVM 的嵌套子模块也全部检出 |
+| 内容核对 | 两个官方算子文件的 SHA-256 与记录相同；被补丁修改的 5 个文件与原始 TL-003 提交逐字节相同；`TileKernels` 的 127 个文件与归档所用副本内容相同 |
+
+需要说明的三点：
+
+1. **网络**：本机直连 `github.com` 的 443 端口超时，`api.github.com` 可以直连；Windows 一侧在 `172.26.208.1:7890` 有现成的代理，WSL 里没有配置。本次所有经过 GitHub 的命令都只在单条命令里临时使用这个代理（`HTTPS_PROXY`、`git -c http.proxy=…`），没有修改全局网络或 git 配置，SSL/TLS 证书校验保持开启。匿名是指不使用任何 GitHub 账号凭据；网络路径仍然经过这个代理。不经代理的匿名访问只验证了 `api.github.com` 这一项。
+2. **公开检出的 TVM 与归档所用副本的差别**：归档实验用的 `3rdparty/tvm` 目录副本与固定提交 `882a7748…` 的文件清单一一对应（不含三个在归档里为空的嵌套子模块 `cutlass`、`cutlass_fpA_intB_gemm`、`libflash_attn`），但有 **54 个文件只差换行符**（`zlib/contrib/dotzlib/` 的 53 个文件和一个 `dlpack` 文档，归档副本是 LF、提交里是 CRLF），都与 Linux 下的编译无关。用 `--submodules` 做的完整检出另外包含这三个嵌套子模块，并且保留了可执行位。所以 `versions.yaml` 里的内容指纹只适用于归档布局的目录副本（`build.py` 的 `content` 状态）；git 检出按提交哈希核对（`git` 状态）。
+3. **没有验证的内容**：在公开克隆并完整检出的源码树上重新构建前端和编译算子（第 3–5 节的独立构建用的是归档布局的目录副本，tree 哈希相同，但依赖目录多了三个嵌套子模块）；不经代理的完整克隆；全新机器。实验结果（gem5）没有重新仿真。
